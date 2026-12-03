@@ -154,12 +154,17 @@ pub(crate) async fn dialog_export_doc_pdf_quick(appwindow: &RnAppWindow, canvas:
         .doc_export_prefs;
     doc_export_prefs.export_format = DocExportFormat::Pdf;
 
-    // Ask for a folder on the first export only. Later presses export into the
-    // same folder and overwrite the PDF, so the document stays in sync there.
-    let dir = if let Some(dir) = canvas
-        .last_export_pdf_dir()
-        .or_else(|| stored_pdf_export_dir(appwindow))
-    {
+    // Ask for a folder on the first export of this document only. Later exports
+    // and document saves sync directly into the assigned folder.
+    let dir = if let Some(dir) = canvas.last_export_pdf_dir().or_else(|| {
+        canvas
+            .output_file()
+            .as_ref()
+            .and_then(canvas::imexport::load_doc_pdf_export_dir)
+    }) {
+        if canvas.last_export_pdf_dir().is_none() {
+            canvas.set_last_export_pdf_dir(Some(dir.clone()));
+        }
         dir
     } else {
         let filedialog = FileDialog::builder()
@@ -167,13 +172,15 @@ pub(crate) async fn dialog_export_doc_pdf_quick(appwindow: &RnAppWindow, canvas:
             .modal(true)
             .accept_label(gettext("Select"))
             .build();
-        filedialog.set_initial_folder(get_initial_folder_for_export(appwindow, canvas).as_ref());
+        let initial_folder = stored_pdf_export_dir(appwindow)
+            .or_else(|| get_initial_folder_for_export(appwindow, canvas));
+        filedialog.set_initial_folder(initial_folder.as_ref());
 
         let Ok(dir) = filedialog.select_folder_future(Some(appwindow)).await else {
             debug!("Did not export document as PDF (folder dialog dismissed or error)");
             return;
         };
-        canvas.set_last_export_pdf_dir(Some(dir.clone()));
+        canvas.assign_pdf_export_dir(Some(dir.clone()));
         remember_pdf_export_dir(appwindow, &dir);
         dir
     };
@@ -190,7 +197,7 @@ pub(crate) async fn dialog_export_doc_pdf_quick(appwindow: &RnAppWindow, canvas:
     {
         error!("Exporting document as PDF failed, Err: `{e:?}`");
         // Forget the folder so the next press can ask for a new location.
-        canvas.set_last_export_pdf_dir(None);
+        canvas.assign_pdf_export_dir(None);
         appwindow
             .overlays()
             .dispatch_toast_error(&gettext("Exporting document as PDF failed"));
@@ -449,6 +456,19 @@ pub(crate) async fn dialog_export_doc_w_prefs(appwindow: &RnAppWindow, canvas: &
                 return
             }
 
+            if appwindow
+                .engine_config()
+                .read()
+                .export_prefs
+                .doc_export_prefs
+                .export_format
+                == DocExportFormat::Pdf
+                && let Some(parent) = file.parent()
+            {
+                canvas.assign_pdf_export_dir(Some(parent.clone()));
+                remember_pdf_export_dir(&appwindow, &parent);
+            }
+
             appwindow.overlays().dispatch_toast_w_button(
                 &gettext("Exported document successfully"),
                 &gettext("View in file manager"),
@@ -542,7 +562,15 @@ fn create_filedialog_export_doc(
 
     filedialog.set_default_filter(Some(&filter));
     filedialog.set_initial_name(Some(&file_name));
-    filedialog.set_initial_folder(get_initial_folder_for_export(appwindow, canvas).as_ref());
+    let initial_folder = if doc_export_prefs.export_format == DocExportFormat::Pdf {
+        canvas
+            .last_export_pdf_dir()
+            .or_else(|| stored_pdf_export_dir(appwindow))
+            .or_else(|| get_initial_folder_for_export(appwindow, canvas))
+    } else {
+        get_initial_folder_for_export(appwindow, canvas)
+    };
+    filedialog.set_initial_folder(initial_folder.as_ref());
 
     filedialog
 }

@@ -94,6 +94,7 @@ mod imp {
         pub(crate) output_file_expect_write: Cell<bool>,
         pub(crate) output_file_expect_write_gen: Cell<u64>,
         pub(crate) save_in_progress: Cell<bool>,
+        pub(crate) pdf_sync_in_progress: Cell<bool>,
         pub(crate) unsaved_changes: Cell<bool>,
         pub(crate) empty: Cell<bool>,
         pub(crate) touch_drawing: Cell<bool>,
@@ -202,6 +203,7 @@ mod imp {
                 output_file_expect_write: Cell::new(false),
                 output_file_expect_write_gen: Cell::new(0),
                 save_in_progress: Cell::new(false),
+                pdf_sync_in_progress: Cell::new(false),
                 unsaved_changes: Cell::new(false),
                 empty: Cell::new(true),
                 touch_drawing: Cell::new(false),
@@ -828,11 +830,35 @@ impl RnCanvas {
     /// cause the file watcher task to either be stopped if `output_file` is
     /// set to `None` or be replaced if set to `Some(...)`.
     pub(crate) fn set_output_file(&self, output_file: Option<gio::File>) {
-        // Forget the remembered PDF export folder when opening/creating a new document or saving elsewhere.
-        if output_file.is_none()
-            || self.output_file().map(|f| f.uri()) != output_file.as_ref().map(|f| f.uri())
-        {
-            self.imp().last_export_pdf_dir.replace(None);
+        let prev_output_file = self.output_file();
+        let changed = match (&prev_output_file, &output_file) {
+            (None, None) => false,
+            (Some(a), Some(b)) => a.uri() != b.uri(),
+            _ => true,
+        };
+        if changed {
+            match (&prev_output_file, &output_file) {
+                (_, None) => {
+                    self.imp().last_export_pdf_dir.replace(None);
+                }
+                (None, Some(new_file)) => {
+                    // First time saving an unsaved document: keep an already-assigned
+                    // PDF folder and persist it for the new document path, or restore
+                    // any previously stored folder if overwriting an existing file.
+                    if let Some(dir) = self.last_export_pdf_dir() {
+                        imexport::save_doc_pdf_export_dir(new_file, Some(&dir));
+                    } else {
+                        self.imp()
+                            .last_export_pdf_dir
+                            .replace(imexport::load_doc_pdf_export_dir(new_file));
+                    }
+                }
+                (Some(_), Some(new_file)) => {
+                    self.imp()
+                        .last_export_pdf_dir
+                        .replace(imexport::load_doc_pdf_export_dir(new_file));
+                }
+            }
         }
         self.set_property("output-file", output_file.to_value());
     }
@@ -1007,6 +1033,14 @@ impl RnCanvas {
 
     pub(crate) fn set_last_export_pdf_dir(&self, dir: Option<gio::File>) {
         self.imp().last_export_pdf_dir.replace(dir);
+    }
+
+    /// Assigns the PDF export folder for this document and persists it for its file path.
+    pub(crate) fn assign_pdf_export_dir(&self, dir: Option<gio::File>) {
+        self.set_last_export_pdf_dir(dir.clone());
+        if let Some(doc_file) = self.output_file() {
+            imexport::save_doc_pdf_export_dir(&doc_file, dir.as_ref());
+        }
     }
 
     pub(crate) fn canvas_layout_manager(&self) -> RnCanvasLayout {
