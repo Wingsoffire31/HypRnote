@@ -105,9 +105,23 @@ mod imp {
                 #[weak(rename_to=colorpicker)]
                 obj,
                 move |btn| {
-                    let h = if btn.is_active() { 74 } else { 34 };
-                    colorpicker.imp().setter_scroller.set_min_content_height(h);
-                    colorpicker.imp().setter_scroller.set_max_content_height(h);
+                    let scroller = colorpicker.imp().setter_scroller.get();
+                    if btn.is_active() {
+                        scroller.set_vscrollbar_policy(gtk4::PolicyType::Never);
+                        scroller.set_propagate_natural_height(true);
+                        scroller.set_max_content_height(74);
+                        scroller.set_min_content_height(74);
+                        scroller.set_height_request(74);
+                        btn.set_icon_name("pan-up-symbolic");
+                    } else {
+                        scroller.set_min_content_height(34);
+                        scroller.set_max_content_height(34);
+                        scroller.set_propagate_natural_height(false);
+                        scroller.set_vscrollbar_policy(gtk4::PolicyType::Automatic);
+                        scroller.set_height_request(34);
+                        btn.set_icon_name("pan-down-symbolic");
+                    }
+                    scroller.queue_resize();
                 }
             ));
 
