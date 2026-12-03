@@ -6,14 +6,79 @@ use gtk4::{gio, glib, prelude::*, subclass::prelude::ObjectSubclassIsExt};
 use p2d::math::Vector2;
 use rnote_compose::ext::Vector2Ext;
 use rnote_engine::WidgetFlags;
-use rnote_engine::engine::export::{DocExportPrefs, DocPagesExportPrefs, SelectionExportPrefs};
+use rnote_engine::engine::export::{
+    DocExportFormat, DocExportPrefs, DocPagesExportPrefs, SelectionExportPrefs,
+};
 use rnote_engine::engine::{EngineSnapshot, StrokeContent};
 use rnote_engine::strokes::Stroke;
 use rnote_engine::strokes::resize::ImageSizeOption;
+use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::{debug, error};
+
+fn pdf_export_folders_path() -> PathBuf {
+    glib::user_config_dir()
+        .join("rnote")
+        .join("pdf_export_folders.json")
+}
+
+fn canonical_doc_key(file: &gio::File) -> Option<String> {
+    let path = file.path()?;
+    let resolved = fs::canonicalize(&path).unwrap_or(path);
+    Some(resolved.to_string_lossy().into_owned())
+}
+
+fn read_pdf_export_folders_map() -> HashMap<String, String> {
+    let path = pdf_export_folders_path();
+    let Ok(data) = fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&data).unwrap_or_default()
+}
+
+pub(crate) fn load_doc_pdf_export_dir(doc_file: &gio::File) -> Option<gio::File> {
+    let key = canonical_doc_key(doc_file)?;
+    let map = read_pdf_export_folders_map();
+    let dir_str = map.get(&key)?;
+    if !Path::new(dir_str).is_dir() {
+        return None;
+    }
+    Some(gio::File::for_path(dir_str))
+}
+
+pub(crate) fn save_doc_pdf_export_dir(doc_file: &gio::File, dir: Option<&gio::File>) {
+    let Some(key) = canonical_doc_key(doc_file) else {
+        return;
+    };
+    let mut map = read_pdf_export_folders_map();
+    match dir.and_then(|d| d.path()) {
+        Some(dir_path) => {
+            map.insert(key, dir_path.to_string_lossy().into_owned());
+        }
+        None => {
+            if map.remove(&key).is_none() {
+                return;
+            }
+        }
+    }
+    let store_path = pdf_export_folders_path();
+    if let Some(parent) = store_path.parent()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        error!("Failed to create config dir for PDF export folders: {e:?}");
+        return;
+    }
+    match serde_json::to_string_pretty(&map) {
+        Ok(json) => {
+            if let Err(e) = fs::write(&store_path, json) {
+                error!("Failed to save PDF export folders map: {e:?}");
+            }
+        }
+        Err(e) => error!("Failed to serialize PDF export folders map: {e:?}"),
+    }
+}
 
 struct SaveInProgressGuard {
     canvas: glib::WeakRef<RnCanvas>,
@@ -412,7 +477,56 @@ impl RnCanvas {
             );
         };
 
+        if let Some(pdf_dir) = self.last_export_pdf_dir() {
+            let canvas_weak = self.downgrade();
+            glib::spawn_future_local(async move {
+                if let Some(canvas) = canvas_weak.upgrade() {
+                    canvas.sync_assigned_pdf(&pdf_dir).await;
+                }
+            });
+        }
+
         Ok(true)
+    }
+
+    /// Re-exports the document as PDF into its assigned folder when saving.
+    pub(crate) async fn sync_assigned_pdf(&self, pdf_dir: &gio::File) {
+        if self.imp().pdf_sync_in_progress.get() {
+            return;
+        }
+        if pdf_dir.path().is_none_or(|p| !p.is_dir()) {
+            return;
+        }
+        struct ResetGuard(glib::WeakRef<RnCanvas>);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                if let Some(canvas) = self.0.upgrade() {
+                    canvas.imp().pdf_sync_in_progress.set(false);
+                }
+            }
+        }
+        self.imp().pdf_sync_in_progress.set(true);
+        let _guard = ResetGuard(self.downgrade());
+
+        let mut doc_export_prefs = self
+            .root()
+            .and_downcast::<RnAppWindow>()
+            .map(|w| w.engine_config().read().export_prefs.doc_export_prefs)
+            .unwrap_or_default();
+        doc_export_prefs.export_format = DocExportFormat::Pdf;
+
+        let file_title = self.doc_title_display();
+        let safe_stem = file_title.replace(['/', '\\'], "_");
+        let pdf_file = pdf_dir.child(format!("{safe_stem}.pdf"));
+
+        if let Err(e) = self
+            .export_doc(&pdf_file, file_title, Some(doc_export_prefs))
+            .await
+        {
+            error!("Syncing PDF to '{}' failed, Err: {e:?}", pdf_file.uri());
+        } else {
+            debug!("Synced PDF to '{}'", pdf_file.uri());
+        }
     }
 
     pub(crate) async fn export_doc(
