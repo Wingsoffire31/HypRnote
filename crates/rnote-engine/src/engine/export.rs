@@ -743,22 +743,30 @@ impl Engine {
                         pages_contents.len()
                     );
                 }
+                use p2d::bounding_volume::BoundingVolume;
                 let page_content = pages_contents.swap_remove(page_index);
-                page_content
-                    .gen_svg(
-                        doc_pages_export_prefs.with_background,
-                        doc_pages_export_prefs.with_pattern,
-                        doc_pages_export_prefs.optimize_printing,
-                        DocPagesExportPrefs::MARGIN,
-                    )?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("Generating Svg for page {page_index} failed, returned None.")
-                    })?
-                    .gen_image(doc_pages_export_prefs.bitmap_scalefactor)?
-                    .into_encoded_bytes(
-                        image::ImageFormat::Png,
-                        Some(doc_pages_export_prefs.jpeg_quality),
-                    )
+                let bounds = page_content
+                    .bounds()
+                    .ok_or_else(|| anyhow::anyhow!("Page {page_index} has no bounds."))?
+                    .loosened(DocPagesExportPrefs::MARGIN);
+                crate::Image::gen_with_cairo(
+                    |cairo_cx| {
+                        page_content.draw_to_cairo(
+                            cairo_cx,
+                            doc_pages_export_prefs.with_background,
+                            doc_pages_export_prefs.with_pattern,
+                            doc_pages_export_prefs.optimize_printing,
+                            DocPagesExportPrefs::MARGIN,
+                            doc_pages_export_prefs.bitmap_scalefactor,
+                        )
+                    },
+                    bounds,
+                    doc_pages_export_prefs.bitmap_scalefactor,
+                )?
+                .into_encoded_bytes(
+                    image::ImageFormat::Png,
+                    Some(doc_pages_export_prefs.jpeg_quality),
+                )
             };
             if oneshot_sender.send(result()).is_err() {
                 error!(

@@ -9,9 +9,12 @@ use gtk4::{
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tracing::{debug, error};
 
 const DEFAULT_MODELS: &[&str] = &[
@@ -31,6 +34,10 @@ const DEFAULT_MODELS: &[&str] = &[
 ];
 
 const MAX_TOOL_ROUNDS: usize = 16;
+const MAX_OPENROUTER_PAYLOAD_BYTES: usize = 7_500_000;
+const MAX_TOOL_RESULT_TRIM_CHARS: usize = 120_000;
+const MAX_HTTP_RETRIES: usize = 3;
+const RETRY_BASE_DELAY_MS: u64 = 2000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct AiChatConfig {
@@ -278,20 +285,92 @@ fn fetch_models_http(api_key: &str) -> anyhow::Result<Vec<OpenRouterModel>> {
     parse_models_response(body)
 }
 
+#[derive(Debug)]
+enum ChatRequestError {
+    PayloadTooLarge { bytes: usize },
+    Cancelled,
+    NonRetryable(String),
+    Retryable(String),
+}
+
+impl std::fmt::Display for ChatRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PayloadTooLarge { bytes } => {
+                let mb = *bytes as f64 / (1024.0 * 1024.0);
+                write!(f, "Request payload ({mb:.2} MB) exceeds OpenRouter 8 MB limit")
+            }
+            Self::Cancelled => write!(f, "Cancelled by user"),
+            Self::NonRetryable(msg) | Self::Retryable(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+fn trim_history_for_payload_limit(history: &mut [serde_json::Value]) -> bool {
+    let mut changed = false;
+    for msg in history.iter_mut() {
+        if msg.get("role").and_then(|r| r.as_str()) == Some("user")
+            && let Some(arr) = msg.get("content").and_then(|c| c.as_array())
+            && arr
+                .iter()
+                .any(|p| p.get("type").and_then(|t| t.as_str()) == Some("image_url"))
+        {
+            let summary = arr
+                .iter()
+                .find_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .unwrap_or("Rendered Rnote page image(s)");
+            msg["content"] = serde_json::json!(format!(
+                "[{summary} — omitted because request exceeded OpenRouter 8 MB limit]"
+            ));
+            changed = true;
+        }
+        if msg.get("role").and_then(|r| r.as_str()) == Some("tool")
+            && let Some(content) = msg.get("content").and_then(|c| c.as_str())
+            && content.len() > MAX_TOOL_RESULT_TRIM_CHARS
+        {
+            let suffix = format!(
+                "\n... [truncated from {} bytes because request exceeded OpenRouter 8 MB limit]",
+                content.len()
+            );
+            let mut cut = MAX_TOOL_RESULT_TRIM_CHARS.saturating_sub(suffix.len());
+            while cut > 0 && !content.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            msg["content"] = serde_json::json!(format!("{}{}", &content[..cut], suffix));
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn send_chat_completion_http(
     api_key: &str,
     model: &str,
     messages: &[serde_json::Value],
     tools: &serde_json::Value,
-) -> anyhow::Result<ChatCompletionResponse> {
+    cancel_flag: &AtomicBool,
+) -> Result<ChatCompletionResponse, ChatRequestError> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(ChatRequestError::Cancelled);
+    }
+
     let payload = serde_json::json!({
         "model": model,
         "messages": messages,
         "tools": tools,
         "tool_choice": "auto",
     });
-    let payload_bytes = serde_json::to_vec(&payload)?;
-    let auth_cfg = write_curl_auth_config(api_key)?;
+    let payload_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| ChatRequestError::NonRetryable(e.to_string()))?;
+
+    if payload_bytes.len() > MAX_OPENROUTER_PAYLOAD_BYTES {
+        return Err(ChatRequestError::PayloadTooLarge {
+            bytes: payload_bytes.len(),
+        });
+    }
+
+    let auth_cfg = write_curl_auth_config(api_key)
+        .map_err(|e| ChatRequestError::NonRetryable(e.to_string()))?;
 
     let mut child = Command::new("curl")
         .arg("-sS")
@@ -315,36 +394,75 @@ fn send_chat_completion_http(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(|e| ChatRequestError::Retryable(format!("Failed to start curl: {e}")))?;
 
-    let write_res = if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&payload_bytes)
-    } else {
-        Ok(())
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&payload_bytes)
+            .map_err(|e| ChatRequestError::Retryable(format!("Failed to write request: {e}")))?;
+    }
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let status = loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ChatRequestError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(120)),
+            Err(e) => {
+                let _ = child.kill();
+                return Err(ChatRequestError::Retryable(format!("curl wait error: {e}")));
+            }
+        }
     };
 
-    let out = child.wait_with_output()?;
-    write_res?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("curl failed: {}", err.trim());
+    let mut stdout_buf = Vec::new();
+    if let Some(ref mut out) = stdout_pipe {
+        let _ = out.read_to_end(&mut stdout_buf);
     }
-    let raw = String::from_utf8(out.stdout)?;
-    let (status, body) = split_http_status(&raw);
-    if let Some(code) = status
+    let mut stderr_buf = Vec::new();
+    if let Some(ref mut err) = stderr_pipe {
+        let _ = err.read_to_end(&mut stderr_buf);
+    }
+
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr_buf);
+        return Err(ChatRequestError::Retryable(format!(
+            "curl failed: {}",
+            err.trim()
+        )));
+    }
+    let raw = String::from_utf8(stdout_buf)
+        .map_err(|e| ChatRequestError::Retryable(format!("Invalid UTF-8 response: {e}")))?;
+    let (http_status, body) = split_http_status(&raw);
+    if let Some(code) = http_status
         && code >= 400
     {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(body)
-            && let Some(msg) = val
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|m| m.as_str())
-        {
-            anyhow::bail!("OpenRouter HTTP {code}: {msg}");
+        let msg = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|val| {
+                val.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.to_string())
+            });
+        let full_msg = match msg {
+            Some(m) => format!("OpenRouter HTTP {code}: {m}"),
+            None => format!("OpenRouter HTTP {code}"),
+        };
+        if matches!(code, 401 | 403) {
+            return Err(ChatRequestError::NonRetryable(full_msg));
         }
-        anyhow::bail!("OpenRouter HTTP {code}");
+        return Err(ChatRequestError::Retryable(full_msg));
     }
     parse_chat_completion_response(body)
+        .map_err(|e| ChatRequestError::Retryable(e.to_string()))
 }
 
 mod imp {
@@ -357,6 +475,7 @@ mod imp {
         pub(crate) history: RefCell<Vec<serde_json::Value>>,
         pub(crate) busy: Cell<bool>,
         pub(crate) generation: Cell<u64>,
+        pub(crate) cancel_flag: RefCell<Option<Arc<AtomicBool>>>,
         pub(crate) model_ids: RefCell<Vec<String>>,
         pub(crate) syncing_model: Cell<bool>,
 
@@ -369,6 +488,7 @@ mod imp {
         pub(crate) messages_scroller: ScrolledWindow,
         pub(crate) input_view: TextView,
         pub(crate) send_btn: Button,
+        pub(crate) stop_btn: Button,
         pub(crate) status_label: Label,
     }
 
@@ -380,6 +500,7 @@ mod imp {
                 history: RefCell::new(Vec::new()),
                 busy: Cell::new(false),
                 generation: Cell::new(0),
+                cancel_flag: RefCell::new(None),
                 model_ids: RefCell::new(DEFAULT_MODELS.iter().map(|s| s.to_string()).collect()),
                 syncing_model: Cell::new(false),
 
@@ -392,6 +513,7 @@ mod imp {
                 messages_scroller: ScrolledWindow::new(),
                 input_view: TextView::new(),
                 send_btn: Button::with_label(&gettext("Send")),
+                stop_btn: Button::with_label(&gettext("Stop")),
                 status_label: Label::new(None),
             }
         }
@@ -566,8 +688,14 @@ impl RnAiChatPanel {
         imp.send_btn.add_css_class("suggested-action");
         imp.send_btn.set_valign(Align::End);
 
+        imp.stop_btn.add_css_class("destructive-action");
+        imp.stop_btn.set_valign(Align::End);
+        imp.stop_btn.set_visible(false);
+        imp.stop_btn.set_sensitive(false);
+
         composer.append(&input_scroll);
         composer.append(&imp.send_btn);
+        composer.append(&imp.stop_btn);
         self.append(&composer);
 
         // Load config and populate models
@@ -637,6 +765,14 @@ impl RnAiChatPanel {
             self,
             move |_| {
                 panel.send_prompt();
+            }
+        ));
+
+        imp.stop_btn.connect_clicked(clone!(
+            #[weak(rename_to = panel)]
+            self,
+            move |_| {
+                panel.stop_generation();
             }
         ));
 
@@ -749,11 +885,33 @@ impl RnAiChatPanel {
         });
     }
 
+    fn set_busy_ui(&self, busy: bool) {
+        let imp = self.imp();
+        imp.busy.set(busy);
+        imp.send_btn.set_sensitive(!busy);
+        imp.send_btn.set_visible(!busy);
+        imp.stop_btn.set_visible(busy);
+        imp.stop_btn.set_sensitive(busy);
+    }
+
+    fn stop_generation(&self) {
+        let imp = self.imp();
+        if let Some(flag) = imp.cancel_flag.borrow_mut().take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        imp.generation.set(imp.generation.get().wrapping_add(1));
+        self.set_busy_ui(false);
+        self.set_status(&gettext("Stopped."));
+        self.append_bubble(&gettext("Stopped"), &gettext("Cancelled by user."), true);
+    }
+
     fn clear_chat(&self) {
         let imp = self.imp();
+        if let Some(flag) = imp.cancel_flag.borrow_mut().take() {
+            flag.store(true, Ordering::Relaxed);
+        }
         imp.generation.set(imp.generation.get().wrapping_add(1));
-        imp.busy.set(false);
-        imp.send_btn.set_sensitive(true);
+        self.set_busy_ui(false);
         imp.history.borrow_mut().clear();
         while let Some(child) = imp.messages_box.first_child() {
             imp.messages_box.remove(&child);
@@ -816,8 +974,11 @@ impl RnAiChatPanel {
         };
         buf.set_text("");
 
-        imp.busy.set(true);
-        imp.send_btn.set_sensitive(false);
+        self.set_busy_ui(true);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Some(prev) = imp.cancel_flag.borrow_mut().replace(cancel_flag.clone()) {
+            prev.store(true, Ordering::Relaxed);
+        }
         self.set_status(&gettext("Thinking..."));
         self.append_bubble(&gettext("You"), &prompt, false);
 
@@ -854,32 +1015,107 @@ impl RnAiChatPanel {
             let first_round_sys_prompt = context_json.as_ref().map(|ctx| {
                 format!("{BASE_SYS_PROMPT}\n\nCurrent active note state (JSON):\n{ctx}")
             });
-            for round in 0..MAX_TOOL_ROUNDS {
+            for _round in 0..MAX_TOOL_ROUNDS {
                 let Some(panel) = panel_weak.upgrade() else {
                     return;
                 };
                 if panel.imp().generation.get() != generation {
                     return;
                 }
-                let mut msgs = Vec::new();
-                let sys_prompt = if round == 0 {
-                    first_round_sys_prompt
-                        .as_deref()
-                        .unwrap_or(BASE_SYS_PROMPT)
-                } else {
-                    BASE_SYS_PROMPT
+                let mut trimmed_once = false;
+                let mut retry_attempt = 0usize;
+                let resp = loop {
+                    let Some(panel) = panel_weak.upgrade() else {
+                        return;
+                    };
+                    if panel.imp().generation.get() != generation {
+                        return;
+                    }
+                    let mut msgs = Vec::new();
+                    let sys_prompt = if _round == 0 {
+                        first_round_sys_prompt
+                            .as_deref()
+                            .unwrap_or(BASE_SYS_PROMPT)
+                    } else {
+                        BASE_SYS_PROMPT
+                    };
+                    msgs.push(serde_json::json!({"role": "system", "content": sys_prompt}));
+                    msgs.extend(panel.imp().history.borrow().iter().cloned());
+
+                    let api_key = cfg.api_key.clone();
+                    let model = cfg.model.clone();
+                    let tools_clone = tools.clone();
+                    let cancel_clone = cancel_flag.clone();
+
+                    let attempt_res = blocking::unblock(move || {
+                        send_chat_completion_http(
+                            &api_key,
+                            &model,
+                            &msgs,
+                            &tools_clone,
+                            &cancel_clone,
+                        )
+                    })
+                    .await;
+
+                    let Some(panel) = panel_weak.upgrade() else {
+                        return;
+                    };
+                    if panel.imp().generation.get() != generation {
+                        return;
+                    }
+
+                    match attempt_res {
+                        Ok(reply) => break Ok(reply),
+                        Err(ChatRequestError::Cancelled) => return,
+                        Err(ChatRequestError::PayloadTooLarge { bytes }) => {
+                            let mb = bytes as f64 / (1024.0 * 1024.0);
+                            if trimmed_once {
+                                break Err(ChatRequestError::NonRetryable(format!(
+                                    "Request payload ({mb:.2} MB) still exceeds OpenRouter 8 MB limit after trimming."
+                                )));
+                            }
+                            trimmed_once = true;
+                            let trimmed = {
+                                let mut hist = panel.imp().history.borrow_mut();
+                                let did_trim = trim_history_for_payload_limit(&mut hist);
+                                hist.push(serde_json::json!({
+                                    "role": "user",
+                                    "content": format!(
+                                        "SYSTEM NOTICE: Your previous request payload was {mb:.2} MB, which exceeds OpenRouter's 8 MB limit. Embedded images / oversized tool outputs in the chat history were trimmed. Inspect at most 1 page at a time (e.g. `rnote_render_page` with `bitmap_scalefactor: 0.35` or `0.5`, or `rnote_list_pages` / `rnote_grep_pages`) instead of loading multiple large pages at once."
+                                    )
+                                }));
+                                did_trim
+                            };
+                            panel.append_bubble(
+                                "⚠ Limit",
+                                &format!(
+                                    "Payload ({mb:.2} MB) > 8 MB limit — {} and informed assistant.",
+                                    if trimmed { "trimmed history" } else { "notified assistant" }
+                                ),
+                                true,
+                            );
+                            panel.set_status(&gettext("Payload > 8 MB, retrying trimmed request..."));
+                        }
+                        Err(ChatRequestError::Retryable(msg))
+                            if retry_attempt < MAX_HTTP_RETRIES =>
+                        {
+                            retry_attempt += 1;
+                            let delay_ms = RETRY_BASE_DELAY_MS * (retry_attempt as u64);
+                            panel.set_status(&format!(
+                                "Error ({msg}). Retrying {retry_attempt}/{MAX_HTTP_RETRIES} in {}s...",
+                                delay_ms / 1000
+                            ));
+                            panel.append_bubble(
+                                &format!("↻ Retry {retry_attempt}/{MAX_HTTP_RETRIES}"),
+                                &msg,
+                                true,
+                            );
+                            glib::timeout_future(Duration::from_millis(delay_ms)).await;
+                        }
+                        Err(e) => break Err(e),
+                    }
                 };
-                msgs.push(serde_json::json!({"role": "system", "content": sys_prompt}));
-                msgs.extend(panel.imp().history.borrow().iter().cloned());
-
-                let api_key = cfg.api_key.clone();
-                let model = cfg.model.clone();
-                let tools_clone = tools.clone();
-
-                let resp = blocking::unblock(move || {
-                    send_chat_completion_http(&api_key, &model, &msgs, &tools_clone)
-                })
-                .await;
 
                 let Some(panel) = panel_weak.upgrade() else {
                     return;
@@ -904,8 +1140,7 @@ impl RnAiChatPanel {
                                 );
                             }
                             panel.set_status("");
-                            panel.imp().busy.set(false);
-                            panel.imp().send_btn.set_sensitive(true);
+                            panel.set_busy_ui(false);
                             return;
                         }
 
@@ -1494,8 +1729,7 @@ impl RnAiChatPanel {
                     Err(e) => {
                         panel.append_bubble(&gettext("Error"), &e.to_string(), false);
                         panel.set_status(&gettext("Request failed."));
-                        panel.imp().busy.set(false);
-                        panel.imp().send_btn.set_sensitive(true);
+                        panel.set_busy_ui(false);
                         return;
                     }
                 }
@@ -1503,8 +1737,7 @@ impl RnAiChatPanel {
 
             if let Some(panel) = panel_weak.upgrade() {
                 panel.set_status("");
-                panel.imp().busy.set(false);
-                panel.imp().send_btn.set_sensitive(true);
+                panel.set_busy_ui(false);
             }
         });
     }
@@ -1565,5 +1798,32 @@ mod tests {
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].id, "call_123");
         assert_eq!(parsed.tool_calls[0].function.name, "rnote_add_text");
+    }
+
+    #[test]
+    fn trims_images_and_large_tool_outputs_for_payload_limit() {
+        let big_tool = "x".repeat(MAX_TOOL_RESULT_TRIM_CHARS + 500);
+        let mut history = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Rendered Rnote page image(s): page_index 1 (scale 0.5)"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": big_tool
+            }),
+        ];
+
+        assert!(trim_history_for_payload_limit(&mut history));
+        let user_text = history[0]["content"].as_str().expect("stringified user msg");
+        assert!(user_text.contains("omitted because request exceeded OpenRouter 8 MB limit"));
+        let tool_text = history[1]["content"].as_str().expect("trimmed tool msg");
+        assert!(tool_text.len() < MAX_TOOL_RESULT_TRIM_CHARS + 200);
+        assert!(tool_text.contains("truncated from"));
+        assert!(!trim_history_for_payload_limit(&mut history));
     }
 }
