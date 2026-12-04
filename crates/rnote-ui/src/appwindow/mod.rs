@@ -282,10 +282,7 @@ impl RnAppWindow {
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |_, _| {
-                let appwindow = window.clone();
-                glib::spawn_future_local(async move {
-                    dialogs::import::filedialog_import_file(&appwindow).await;
-                });
+                dialogs::import::trigger_import(&window);
                 glib::Propagation::Stop
             }
         ));

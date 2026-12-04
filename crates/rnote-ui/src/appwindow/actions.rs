@@ -983,13 +983,7 @@ impl RnAppWindow {
             #[weak(rename_to=appwindow)]
             self,
             move |_, _| {
-                glib::spawn_future_local(clone!(
-                    #[weak]
-                    appwindow,
-                    async move {
-                        dialogs::import::filedialog_import_file(&appwindow).await;
-                    }
-                ));
+                dialogs::import::trigger_import(&appwindow);
             }
         ));
 
@@ -1354,6 +1348,13 @@ impl RnAppWindow {
         );
         app.set_accels_for_action("win.zoom-reset", &["<Ctrl>0", "<Ctrl>KP_0"]);
         app.set_accels_for_action("win.zoom-out", &["<Ctrl>minus", "<Ctrl>KP_Subtract"]);
+        // Also register it as a normal accelerator: this makes the shortcut
+        // visible in menus/shortcut help. The shortcut controller below is a
+        // fallback; `trigger_import()` debounces duplicate activations.
+        app.set_accels_for_action(
+            "win.import-file",
+            &["<Ctrl><Shift>i", "<Ctrl><Shift>I"],
+        );
         app.set_accels_for_action("win.undo", &["<Ctrl>z"]);
         app.set_accels_for_action("win.redo", &["<Ctrl><Shift>z"]);
         app.set_accels_for_action("win.clipboard-copy", &["<Ctrl>c"]);

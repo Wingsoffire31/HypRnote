@@ -13,7 +13,9 @@ use hayro::hayro_syntax;
 use num_traits::ToPrimitive;
 use p2d::math::Vector2;
 use rnote_engine::engine::import::{PdfImportPageSpacing, PdfImportPagesType};
+use std::cell::Cell;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{debug, error};
 
 /// Opens a new rnote save file in a new tab
@@ -68,6 +70,35 @@ fn initial_import_folder(appwindow: &RnAppWindow) -> Option<gio::File> {
         .workspacebrowser()
         .dir_list_dir()
         .map(gio::File::for_path)
+}
+
+thread_local! {
+    static LAST_IMPORT_TRIGGER: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Opens the import dialog once, even if both an accelerator and a shortcut
+/// controller fire for the same key press.
+pub(crate) fn trigger_import(appwindow: &RnAppWindow) {
+    let now = Instant::now();
+    let duplicate = LAST_IMPORT_TRIGGER.with(|last| {
+        if last
+            .get()
+            .is_some_and(|previous| now.duration_since(previous) < Duration::from_millis(500))
+        {
+            true
+        } else {
+            last.set(Some(now));
+            false
+        }
+    });
+    if duplicate {
+        return;
+    }
+
+    let appwindow = appwindow.clone();
+    glib::spawn_future_local(async move {
+        filedialog_import_file(&appwindow).await;
+    });
 }
 
 pub(crate) async fn filedialog_import_file(appwindow: &RnAppWindow) {
