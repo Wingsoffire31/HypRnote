@@ -66,11 +66,15 @@ fn trim_json_value(value: &mut serde_json::Value, max_items: usize, max_string: 
 /// Downscales and converts a rendered page to a compact grayscale PNG so it
 /// costs as few vision tokens as possible while handwriting stays readable.
 fn compact_page_image(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    compact_page_image_with_max(bytes, MAX_PAGE_IMAGE_DIM)
+}
+
+fn compact_page_image_with_max(bytes: Vec<u8>, max_dim: u32) -> Option<Vec<u8>> {
     let image = image::load_from_memory(&bytes).ok()?;
     let (width, height) = image.dimensions();
     let longest = width.max(height);
-    let image = if longest > MAX_PAGE_IMAGE_DIM {
-        let factor = MAX_PAGE_IMAGE_DIM as f64 / longest as f64;
+    let image = if longest > max_dim {
+        let factor = max_dim as f64 / longest as f64;
         let new_width = (width as f64 * factor).round().max(1.0) as u32;
         let new_height = (height as f64 * factor).round().max(1.0) as u32;
         image.resize_exact(new_width, new_height, FilterType::Lanczos3)
@@ -462,6 +466,84 @@ fn send_chat_completion_http(
         anyhow::bail!("OpenRouter HTTP {code}");
     }
     parse_chat_completion_response(body)
+}
+
+/// Sends a rendered page to a vision-capable model and returns the transcript.
+fn send_ocr_http(api_key: &str, model: &str, page_b64: &str, language: &str) -> anyhow::Result<String> {
+    let payload = serde_json::json!({
+        "model": model,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": format!(
+                        "Transcribe ALL text on this notebook page verbatim, including handwriting. Preserve the original line structure and reading order. Language hint: {language}. Output only the transcription, without explanations or markdown fences."
+                    )
+                },
+                {
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:image/png;base64,{page_b64}") }
+                }
+            ]
+        }],
+        "max_tokens": 2048,
+    });
+    let payload_bytes = serde_json::to_vec(&payload)?;
+    let auth_cfg = write_curl_auth_config(api_key)?;
+
+    let mut child = Command::new("curl")
+        .arg("-sS")
+        .arg("-m")
+        .arg("120")
+        .arg("-w")
+        .arg("\n%{http_code}")
+        .arg("-X")
+        .arg("POST")
+        .arg("-K")
+        .arg(&auth_cfg.0)
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("-d")
+        .arg("@-")
+        .arg("https://openrouter.ai/api/v1/chat/completions")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&payload_bytes)
+    } else {
+        Ok(())
+    };
+    let out = child.wait_with_output()?;
+    write_res?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("curl failed: {}", err.trim());
+    }
+
+    let raw = String::from_utf8(out.stdout)?;
+    let (status, body) = split_http_status(&raw);
+    if let Some(code) = status
+        && code >= 400
+    {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(body)
+            && let Some(message) = value
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(|message| message.as_str())
+        {
+            anyhow::bail!("OpenRouter HTTP {code}: {message}");
+        }
+        anyhow::bail!("OpenRouter HTTP {code}");
+    }
+
+    let reply = parse_chat_completion_response(body)?;
+    reply
+        .content
+        .ok_or_else(|| anyhow::anyhow!("OCR returned no text"))
 }
 
 mod imp {
@@ -1439,6 +1521,68 @@ impl RnAiChatPanel {
                                         Err(anyhow::anyhow!(
                                             "Missing 'page_index' or 'html' for rnote_write_page"
                                         ))
+                                    }
+                                }
+                                Ok(args) if tc.function.name == "rnote_ocr_page" => {
+                                    if let Some(page_index) =
+                                        args.get("page_index").and_then(|v| v.as_u64())
+                                    {
+                                    let page_idx = page_index as usize;
+                                    let scale = args
+                                        .get("bitmap_scalefactor")
+                                        .and_then(|v| v.as_f64())
+                                        .unwrap_or(1.0)
+                                        .clamp(0.5, 2.0);
+                                    let language = args
+                                        .get("language")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("de")
+                                        .to_string();
+
+                                    let png_res = match canvas_weak.upgrade() {
+                                        Some(canvas) => match canvas.try_engine_ref() {
+                                            Ok(engine) => {
+                                                Ok(engine.export_doc_page_png(page_idx, scale))
+                                            }
+                                            Err(_) => Err(anyhow::anyhow!("Canvas engine is currently busy")),
+                                        },
+                                        None => Err(anyhow::anyhow!("Target canvas tab was closed")),
+                                    };
+                                    match png_res {
+                                        Ok(rx) => match rx.await {
+                                            Ok(Ok(bytes)) => {
+                                                use base64::Engine as _;
+                                                match compact_page_image_with_max(bytes, 1600) {
+                                                    Some(compact) => {
+                                                        let b64 = base64::engine::general_purpose::STANDARD
+                                                            .encode(compact);
+                                                        let api_key = cfg.api_key.clone();
+                                                        let model = cfg.model.clone();
+                                                        match blocking::unblock(move || {
+                                                            send_ocr_http(&api_key, &model, &b64, &language)
+                                                        })
+                                                        .await
+                                                        {
+                                                            Ok(text) => Ok((
+                                                                serde_json::json!({
+                                                                    "page_index": page_idx,
+                                                                    "text": text
+                                                                }),
+                                                                rnote_engine::WidgetFlags::default(),
+                                                            )),
+                                                            Err(e) => Err(e),
+                                                        }
+                                                    }
+                                                    None => Err(anyhow::anyhow!("Failed to prepare page image for OCR")),
+                                                }
+                                            }
+                                            Ok(Err(e)) => Err(e),
+                                            Err(e) => Err(anyhow::anyhow!("OCR render channel failed: {e}")),
+                                        },
+                                        Err(e) => Err(e),
+                                    }
+                                    } else {
+                                        Err(anyhow::anyhow!("Missing 'page_index' for rnote_ocr_page"))
                                     }
                                 }
                                 Ok(args) if tc.function.name == "rnote_render_page" => {
