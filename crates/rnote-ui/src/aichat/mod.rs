@@ -6,6 +6,7 @@ use gtk4::{
     PasswordEntry, PolicyType, Revealer, RevealerTransitionType, ScrolledWindow, Separator,
     StringList, TextView, ToggleButton, WrapMode, gdk, glib, glib::clone, subclass::prelude::*,
 };
+use image::{GenericImageView, imageops::FilterType, ImageFormat};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -31,6 +32,122 @@ const DEFAULT_MODELS: &[&str] = &[
 ];
 
 const MAX_TOOL_ROUNDS: usize = 16;
+/// Keep the note context and chat history inside a typical model context window.
+const MAX_CONTEXT_JSON_CHARS: usize = 16_000;
+const MAX_HISTORY_MESSAGES: usize = 12;
+const MAX_HISTORY_STRING_CHARS: usize = 4_000;
+/// Vision models bill images by resolution; handwriting stays legible at this size.
+const MAX_PAGE_IMAGE_DIM: u32 = 1024;
+
+/// Recursively caps arrays and strings in a JSON value.
+fn trim_json_value(value: &mut serde_json::Value, max_items: usize, max_string: usize) {
+    match value {
+        serde_json::Value::Array(items) => {
+            items.truncate(max_items);
+            for item in items.iter_mut() {
+                trim_json_value(item, max_items, max_string);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for child in map.values_mut() {
+                trim_json_value(child, max_items, max_string);
+            }
+        }
+        serde_json::Value::String(text) => {
+            if text.chars().count() > max_string {
+                let shortened: String = text.chars().take(max_string).collect();
+                *text = format!("{shortened} … [truncated]");
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Downscales and converts a rendered page to a compact grayscale PNG so it
+/// costs as few vision tokens as possible while handwriting stays readable.
+fn compact_page_image(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let image = image::load_from_memory(&bytes).ok()?;
+    let (width, height) = image.dimensions();
+    let longest = width.max(height);
+    let image = if longest > MAX_PAGE_IMAGE_DIM {
+        let factor = MAX_PAGE_IMAGE_DIM as f64 / longest as f64;
+        let new_width = (width as f64 * factor).round().max(1.0) as u32;
+        let new_height = (height as f64 * factor).round().max(1.0) as u32;
+        image.resize_exact(new_width, new_height, FilterType::Lanczos3)
+    } else {
+        image
+    };
+
+    let mut output = Vec::new();
+    image::DynamicImage::ImageLuma8(image.to_luma8())
+        .write_to(&mut std::io::Cursor::new(&mut output), ImageFormat::Png)
+        .ok()?;
+    Some(output)
+}
+
+/// Removes rendered page images from a history message before it is trimmed.
+///
+/// Truncating a `data:image/png;base64,...` URL corrupts the image and makes
+/// providers answer `422 Provider returned error`.
+fn sanitize_history_images(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("type").and_then(|v| v.as_str()) == Some("image_url") {
+                *value = serde_json::json!({
+                    "type": "text",
+                    "text": "[Rendered Rnote page image omitted to save bandwidth]"
+                });
+                return;
+            }
+            for child in map.values_mut() {
+                sanitize_history_images(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                sanitize_history_images(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Builds a bounded summary of the active note for the system prompt.
+fn compact_context_json(appwindow: &RnAppWindow) -> Option<String> {
+    let canvas = appwindow.active_tab_canvas()?;
+    let engine_ref = canvas.try_engine_ref().ok()?;
+    let mut value = serde_json::json!({
+        "inspect": rnote_engine::mcp::inspect_engine(&engine_ref),
+        "pages": rnote_engine::page_html::list_pages_summary(&engine_ref),
+    });
+    if let Some(path) = canvas.output_file().and_then(|file| file.path()) {
+        if let Some(map) = value.as_object_mut() {
+            map.insert(
+                "active_file_path".to_string(),
+                serde_json::json!(path.display().to_string()),
+            );
+        }
+    }
+
+    for (items, string_chars) in [(200, 400), (80, 300), (30, 200), (10, 120), (3, 80)] {
+        let mut trimmed = value.clone();
+        trim_json_value(&mut trimmed, items, string_chars);
+        let json = trimmed.to_string();
+        if json.chars().count() <= MAX_CONTEXT_JSON_CHARS {
+            return Some(json);
+        }
+    }
+
+    let mut trimmed = value;
+    trim_json_value(&mut trimmed, 1, 40);
+    Some(
+        trimmed
+            .to_string()
+            .chars()
+            .take(MAX_CONTEXT_JSON_CHARS)
+            .collect(),
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct AiChatConfig {
@@ -355,6 +472,8 @@ mod imp {
         pub(crate) appwindow: glib::WeakRef<RnAppWindow>,
         pub(crate) config: RefCell<AiChatConfig>,
         pub(crate) history: RefCell<Vec<serde_json::Value>>,
+        /// Page images rendered by tools, consumed exactly once by the next request.
+        pub(crate) pending_images: RefCell<Vec<(usize, f64, String)>>,
         pub(crate) busy: Cell<bool>,
         pub(crate) generation: Cell<u64>,
         pub(crate) model_ids: RefCell<Vec<String>>,
@@ -378,6 +497,7 @@ mod imp {
                 appwindow: glib::WeakRef::new(),
                 config: RefCell::new(AiChatConfig::default()),
                 history: RefCell::new(Vec::new()),
+                pending_images: RefCell::new(Vec::new()),
                 busy: Cell::new(false),
                 generation: Cell::new(0),
                 model_ids: RefCell::new(DEFAULT_MODELS.iter().map(|s| s.to_string()).collect()),
@@ -755,6 +875,7 @@ impl RnAiChatPanel {
         imp.busy.set(false);
         imp.send_btn.set_sensitive(true);
         imp.history.borrow_mut().clear();
+        imp.pending_images.borrow_mut().clear();
         while let Some(child) = imp.messages_box.first_child() {
             imp.messages_box.remove(&child);
         }
@@ -826,22 +947,7 @@ impl RnAiChatPanel {
             .push(serde_json::json!({"role": "user", "content": prompt}));
 
         let context_json = if cfg.include_context {
-            appwindow.active_tab_canvas().and_then(|canvas| {
-                let engine_ref = canvas.try_engine_ref().ok()?;
-                let mut val = serde_json::json!({
-                    "inspect": rnote_engine::mcp::inspect_engine(&engine_ref),
-                    "pages": rnote_engine::page_html::list_pages_summary(&engine_ref),
-                });
-                if let Some(path) = canvas.output_file().and_then(|f| f.path())
-                    && let Some(obj) = val.as_object_mut()
-                {
-                    obj.insert(
-                        "active_file_path".to_string(),
-                        serde_json::json!(path.display().to_string()),
-                    );
-                }
-                Some(serde_json::to_string(&val).unwrap_or_default())
-            })
+            compact_context_json(&appwindow)
         } else {
             None
         };
@@ -870,7 +976,38 @@ impl RnAiChatPanel {
                     BASE_SYS_PROMPT
                 };
                 msgs.push(serde_json::json!({"role": "system", "content": sys_prompt}));
-                msgs.extend(panel.imp().history.borrow().iter().cloned());
+                {
+                    let history = panel.imp().history.borrow();
+                    let start = history.len().saturating_sub(MAX_HISTORY_MESSAGES);
+                    for message in history.iter().skip(start) {
+                        let mut trimmed = message.clone();
+                        sanitize_history_images(&mut trimmed);
+                        trim_json_value(&mut trimmed, 32, MAX_HISTORY_STRING_CHARS);
+                        msgs.push(trimmed);
+                    }
+                }
+
+                // Send freshly rendered page images once, without storing their
+                // base64 blobs in the history.
+                let pending = panel.imp().pending_images.borrow_mut().drain(..).collect::<Vec<_>>();
+                if !pending.is_empty() {
+                    let desc = pending
+                        .iter()
+                        .map(|(index, scale, _)| format!("page_index {index} (scale {scale})"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let mut parts = vec![serde_json::json!({
+                        "type": "text",
+                        "text": format!("Rendered Rnote page image(s): {desc}")
+                    })];
+                    for (_, _, b64) in pending {
+                        parts.push(serde_json::json!({
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:image/png;base64,{b64}") }
+                        }));
+                    }
+                    msgs.push(serde_json::json!({"role": "user", "content": parts}));
+                }
 
                 let api_key = cfg.api_key.clone();
                 let model = cfg.model.clone();
@@ -1340,8 +1477,10 @@ impl RnAiChatPanel {
                                                 match png_res {
                                                     Ok(Ok(bytes)) => {
                                                         use base64::Engine as _;
+                                                        let compact = compact_page_image(bytes)
+                                                            .unwrap_or_default();
                                                         let b64 = base64::engine::general_purpose::STANDARD
-                                                            .encode(bytes);
+                                                            .encode(compact);
                                                         rendered_page_images.push((
                                                             page_idx,
                                                             scale,
@@ -1440,53 +1579,11 @@ impl RnAiChatPanel {
                         }
 
                         if !rendered_page_images.is_empty() {
-                            // Strip base64 PNG blobs from earlier turns/rounds so history does not
-                            // grow unboundedly and re-upload old page screenshots on every request.
-                            {
-                                let mut hist = panel.imp().history.borrow_mut();
-                                for msg in hist.iter_mut() {
-                                    if msg.get("role").and_then(|r| r.as_str()) == Some("user")
-                                        && let Some(arr) =
-                                            msg.get("content").and_then(|c| c.as_array())
-                                        && arr.iter().any(|p| {
-                                            p.get("type").and_then(|t| t.as_str())
-                                                == Some("image_url")
-                                        })
-                                    {
-                                        let summary = arr
-                                            .iter()
-                                            .find_map(|p| p.get("text").and_then(|t| t.as_str()))
-                                            .unwrap_or("Rendered Rnote page image(s)");
-                                        msg["content"] = serde_json::json!(format!(
-                                            "[{summary} — omitted from older turn to save bandwidth]"
-                                        ));
-                                    }
-                                }
-                            }
-                            let mut parts: Vec<serde_json::Value> = Vec::new();
-                            let desc = rendered_page_images
-                                .iter()
-                                .map(|(idx, scale, _)| {
-                                    format!("page_index {idx} (scale {scale})")
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            parts.push(serde_json::json!({
-                                "type": "text",
-                                "text": format!("Rendered Rnote page image(s): {desc}")
-                            }));
-                            for (_, _, b64) in rendered_page_images {
-                                parts.push(serde_json::json!({
-                                    "type": "image_url",
-                                    "image_url": {
-                                        "url": format!("data:image/png;base64,{b64}")
-                                    }
-                                }));
-                            }
-                            panel.imp().history.borrow_mut().push(serde_json::json!({
-                                "role": "user",
-                                "content": parts,
-                            }));
+                            panel
+                                .imp()
+                                .pending_images
+                                .borrow_mut()
+                                .extend(rendered_page_images.drain(..));
                         }
 
                         panel.set_status(&gettext("Applying changes & continuing..."));
@@ -1566,4 +1663,44 @@ mod tests {
         assert_eq!(parsed.tool_calls[0].id, "call_123");
         assert_eq!(parsed.tool_calls[0].function.name, "rnote_add_text");
     }
+    #[test]
+    fn trims_json_arrays_and_strings() {
+        let mut value = serde_json::json!({
+            "items": [1, 2, 3, 4, 5],
+            "text": "abcdefghij",
+            "nested": { "text": "0123456789" }
+        });
+        trim_json_value(&mut value, 2, 4);
+        assert_eq!(value["items"].as_array().unwrap().len(), 2);
+        assert!(value["text"].as_str().unwrap().starts_with("abcd"));
+        assert!(value["nested"]["text"].as_str().unwrap().starts_with("0123"));
+    }
+
+    #[test]
+    fn sanitizes_history_images() {
+        let mut message = serde_json::json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "page 4" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+            ]
+        });
+        sanitize_history_images(&mut message);
+        assert!(message.to_string().contains("image omitted"));
+        assert!(!message.to_string().contains("image_url"));
+    }
+
+    #[test]
+    fn compacts_large_page_image() {
+        let source = image::DynamicImage::new_rgb8(1600, 2200);
+        let mut bytes = Vec::new();
+        source
+            .write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png)
+            .unwrap();
+        let compact = super::compact_page_image(bytes).expect("compact image");
+        let decoded = image::load_from_memory(&compact).expect("decode compact image");
+        assert!(decoded.width() <= super::MAX_PAGE_IMAGE_DIM);
+        assert!(decoded.height() <= super::MAX_PAGE_IMAGE_DIM);
+    }
+
 }
