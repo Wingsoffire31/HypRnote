@@ -460,7 +460,7 @@ impl RnCanvas {
             // Clear `output_file_expect_write` after a short grace window so future external changes are detected,
             // guarded by `output_file_expect_write_gen` so a newer save isn't cleared prematurely.
             let canvas_weak = self.downgrade();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
+            glib::timeout_add_local_once(std::time::Duration::from_millis(2000), move || {
                 if let Some(canvas) = canvas_weak.upgrade()
                     && canvas.imp().output_file_expect_write_gen.get() == expected_write_gen
                 {
