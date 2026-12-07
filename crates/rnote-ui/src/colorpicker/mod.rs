@@ -9,8 +9,8 @@ pub(crate) use colorsetter::RnColorSetter;
 // Imports
 use crate::RnAppWindow;
 use gtk4::{
-    Button, ColorDialog, CompositeTemplate, Label, ScrolledWindow, ToggleButton, Widget, gdk, glib,
-    glib::clone, prelude::*, subclass::prelude::*,
+    Button, ColorDialog, CompositeTemplate, Label, ScrolledWindow, ToggleButton, Widget, gdk, gio,
+    glib, glib::clone, prelude::*, subclass::prelude::*,
 };
 use once_cell::sync::Lazy;
 use rnote_compose::{Color, color};
@@ -35,6 +35,8 @@ mod imp {
         pub(crate) stroke_color: RefCell<gdk::RGBA>,
         pub(crate) fill_color: RefCell<gdk::RGBA>,
         pub(crate) color_dialog: glib::WeakRef<ColorDialog>,
+        /// Guard against programmatic setter changes cascading into toggled handlers.
+        pub(crate) refreshing: std::cell::Cell<bool>,
 
         #[template_child]
         pub(crate) active_colors_box: TemplateChild<gtk4::Box>,
@@ -66,6 +68,7 @@ mod imp {
                 )),
                 fill_color: RefCell::new(gdk::RGBA::from_compose_color(*super::FILL_COLOR_DEFAULT)),
                 color_dialog: glib::WeakRef::new(),
+                refreshing: std::cell::Cell::new(false),
 
                 active_colors_box: TemplateChild::default(),
                 stroke_color_pad: TemplateChild::default(),
@@ -111,6 +114,18 @@ mod imp {
                     colorpicker.imp().set_rows_expanded(btn.is_active());
                 }
             ));
+
+            let settings = gio::Settings::new(crate::config::APP_ID);
+            if settings
+                .settings_schema()
+                .is_some_and(|schema| schema.has_key("colorpicker-keep-rows"))
+            {
+                let keep_button = self.keep_rows_button.get();
+                keep_button.set_active(settings.boolean("colorpicker-keep-rows"));
+                keep_button.connect_active_notify(move |button| {
+                    let _ = settings.set_boolean("colorpicker-keep-rows", button.is_active());
+                });
+            }
 
             self.stroke_color_pad
                 .bind_property("color", &*obj, "stroke-color")
@@ -240,7 +255,7 @@ mod imp {
                     #[weak(rename_to=colorpicker)]
                     obj,
                     move |setter| {
-                        if !setter.is_active() {
+                        if !setter.is_active() || colorpicker.imp().refreshing.get() {
                             return;
                         }
 
@@ -431,8 +446,11 @@ impl RnColorPicker {
     }
 
     pub(crate) fn deselect_setters(&self) {
-        for setter in self.imp().setters.borrow().iter() {
+        let imp = self.imp();
+        imp.refreshing.set(true);
+        for setter in imp.setters.borrow().iter() {
             setter.set_active(false);
         }
+        imp.refreshing.set(false);
     }
 }

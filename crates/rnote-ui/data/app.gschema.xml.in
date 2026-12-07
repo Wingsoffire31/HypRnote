@@ -233,6 +233,10 @@
       <default>true</default>
       <summary>lock the eraser tool</summary>
     </key>
+    <key name="colorpicker-keep-rows" type="b">
+      <default>false</default>
+      <summary>Keep the second color row visible</summary>
+    </key>
     <key name="export-pdf-folder" type="s">
       <default>''</default>
       <summary>Folder used by the quick PDF export</summary>

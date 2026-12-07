@@ -95,6 +95,8 @@ mod imp {
         pub(crate) output_file_expect_write_gen: Cell<u64>,
         pub(crate) save_in_progress: Cell<bool>,
         pub(crate) pdf_sync_in_progress: Cell<bool>,
+        /// A save arrived while a PDF export was running.
+        pub(crate) pdf_sync_pending: Cell<bool>,
         pub(crate) unsaved_changes: Cell<bool>,
         pub(crate) empty: Cell<bool>,
         pub(crate) touch_drawing: Cell<bool>,
@@ -204,6 +206,7 @@ mod imp {
                 output_file_expect_write_gen: Cell::new(0),
                 save_in_progress: Cell::new(false),
                 pdf_sync_in_progress: Cell::new(false),
+                pdf_sync_pending: Cell::new(false),
                 unsaved_changes: Cell::new(false),
                 empty: Cell::new(true),
                 touch_drawing: Cell::new(false),

@@ -89,6 +89,54 @@ fn compact_page_image_with_max(bytes: Vec<u8>, max_dim: u32) -> Option<Vec<u8>> 
     Some(output)
 }
 
+/// Trims history values but never cuts tool-call arguments or ids in half.
+fn trim_history_value(value: &mut serde_json::Value, max_items: usize, max_string: usize) {
+    match value {
+        serde_json::Value::Array(items) => {
+            items.truncate(max_items);
+            for item in items.iter_mut() {
+                trim_history_value(item, max_items, max_string);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if matches!(
+                    key.as_str(),
+                    "arguments" | "tool_call_id" | "id" | "name" | "type" | "role"
+                ) {
+                    continue;
+                }
+                trim_history_value(child, max_items, max_string);
+            }
+        }
+        serde_json::Value::String(text) => {
+            if text.chars().count() > max_string {
+                let shortened: String = text.chars().take(max_string).collect();
+                *text = format!("{shortened} … [truncated]");
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Keeps complete assistant/tool turns instead of cutting between a tool
+/// message and its preceding `tool_calls` block.
+fn select_history_window(history: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    if history.len() <= MAX_HISTORY_MESSAGES {
+        return history.to_vec();
+    }
+    let mut start = history.len() - MAX_HISTORY_MESSAGES;
+    while start < history.len()
+        && history[start]
+            .get("role")
+            .and_then(|role| role.as_str())
+            == Some("tool")
+    {
+        start += 1;
+    }
+    history[start..].to_vec()
+}
+
 /// Removes rendered page images from a history message before it is trimmed.
 ///
 /// Truncating a `data:image/png;base64,...` URL corrupts the image and makes
@@ -197,21 +245,25 @@ pub(crate) fn save_config_to(path: &Path, cfg: &AiChatConfig) -> anyhow::Result<
         fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(cfg)?;
-    #[cfg(unix)]
+    let temporary = path.with_extension(format!("tmp.{}", std::process::id()));
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(json.as_bytes())?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, json.as_bytes())?;
-    }
+    fs::rename(&temporary, path)?;
     Ok(())
 }
 
@@ -250,24 +302,30 @@ pub(crate) fn parse_models_response(json_str: &str) -> anyhow::Result<Vec<OpenRo
     Ok(models)
 }
 
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+/// Some OpenAI-compatible providers send tool arguments as a JSON object
+/// instead of a JSON-encoded string; accept both.
+fn deserialize_tool_arguments<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
-    T: Default + Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
-    let opt = Option::deserialize(deserializer)?;
-    Ok(opt.unwrap_or_default())
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(text) => text,
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ToolFunctionCall {
     pub(crate) name: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_tool_arguments")]
     pub(crate) arguments: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct OpenAiToolCall {
+    #[serde(default)]
     pub(crate) id: String,
     pub(crate) function: ToolFunctionCall,
 }
@@ -1060,11 +1118,9 @@ impl RnAiChatPanel {
                 msgs.push(serde_json::json!({"role": "system", "content": sys_prompt}));
                 {
                     let history = panel.imp().history.borrow();
-                    let start = history.len().saturating_sub(MAX_HISTORY_MESSAGES);
-                    for message in history.iter().skip(start) {
-                        let mut trimmed = message.clone();
+                    for mut trimmed in select_history_window(&history) {
                         sanitize_history_images(&mut trimmed);
-                        trim_json_value(&mut trimmed, 32, MAX_HISTORY_STRING_CHARS);
+                        trim_history_value(&mut trimmed, 32, MAX_HISTORY_STRING_CHARS);
                         msgs.push(trimmed);
                     }
                 }
@@ -1072,6 +1128,7 @@ impl RnAiChatPanel {
                 // Send freshly rendered page images once, without storing their
                 // base64 blobs in the history.
                 let pending = panel.imp().pending_images.borrow_mut().drain(..).collect::<Vec<_>>();
+                let sent_images = pending.clone();
                 if !pending.is_empty() {
                     let desc = pending
                         .iter()
@@ -1563,13 +1620,24 @@ impl RnAiChatPanel {
                                                         })
                                                         .await
                                                         {
-                                                            Ok(text) => Ok((
+                                                            Ok(text) => {
+                                                                if panel_weak
+                                                                    .upgrade()
+                                                                    .is_none_or(|panel| {
+                                                                        panel.imp().generation.get()
+                                                                            != generation
+                                                                    })
+                                                                {
+                                                                    return;
+                                                                }
+                                                                Ok((
                                                                 serde_json::json!({
                                                                     "page_index": page_idx,
                                                                     "text": text
                                                                 }),
                                                                 rnote_engine::WidgetFlags::default(),
-                                                            )),
+                                                            ))
+                                                            }
                                                             Err(e) => Err(e),
                                                         }
                                                     }
@@ -1733,6 +1801,12 @@ impl RnAiChatPanel {
                         panel.set_status(&gettext("Applying changes & continuing..."));
                     }
                     Err(e) => {
+                        // Put the vision images back so a retry still has them.
+                        panel
+                            .imp()
+                            .pending_images
+                            .borrow_mut()
+                            .extend(sent_images);
                         panel.append_bubble(&gettext("Error"), &e.to_string(), false);
                         panel.set_status(&gettext("Request failed."));
                         panel.imp().busy.set(false);
@@ -1845,6 +1919,84 @@ mod tests {
         let decoded = image::load_from_memory(&compact).expect("decode compact image");
         assert!(decoded.width() <= super::MAX_PAGE_IMAGE_DIM);
         assert!(decoded.height() <= super::MAX_PAGE_IMAGE_DIM);
+    }
+
+    #[test]
+    fn history_window_starts_at_turn_boundary() {
+        let mut history = Vec::new();
+        for index in 0..20 {
+            history.push(serde_json::json!({"role": "user", "content": format!("u{index}")}));
+            history.push(serde_json::json!({
+                "role": "assistant",
+                "tool_calls": [{"id": "c", "function": {"name": "rnote_read_page", "arguments": "{}"}}]
+            }));
+            history.push(serde_json::json!({"role": "tool", "tool_call_id": "c", "content": "ok"}));
+        }
+        let window = super::select_history_window(&history);
+        assert!(window.len() <= super::MAX_HISTORY_MESSAGES);
+        assert_ne!(
+            window[0].get("role").and_then(|r| r.as_str()),
+            Some("tool"),
+            "history must not start with an orphan tool message"
+        );
+    }
+
+    #[test]
+    fn trim_history_keeps_tool_arguments_intact() {
+        let long_args = "x".repeat(9000);
+        let mut message = serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call_1",
+                "function": { "name": "rnote_write_page", "arguments": long_args.clone() }
+            }]
+        });
+        super::trim_history_value(&mut message, 32, super::MAX_HISTORY_STRING_CHARS);
+        assert_eq!(
+            message["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap()
+                .len(),
+            long_args.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_config_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rnote-aichat-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ai_chat.json");
+        let cfg = super::AiChatConfig {
+            api_key: "test-key".to_string(),
+            ..Default::default()
+        };
+        super::save_config_to(&path, &cfg).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config must be private");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn accepts_object_tool_arguments() {
+        let json = r#"{
+            "choices": [{
+                "message": {
+                    "content": null,
+                    "tool_calls": [{
+                        "function": {
+                            "name": "rnote_add_text",
+                            "arguments": {"text": "hallo", "x": 10}
+                        }
+                    }]
+                }
+            }]
+        }"#;
+        let parsed = super::parse_chat_completion_response(json).expect("response");
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert!(parsed.tool_calls[0].function.arguments.contains("hallo"));
     }
 
 }

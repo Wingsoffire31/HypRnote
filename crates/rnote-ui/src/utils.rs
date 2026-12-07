@@ -145,6 +145,35 @@ pub(crate) fn default_file_title_for_export(
 ///
 /// Compared to `canonicalize()`, the files do not need to exist on the fs and symlinks are not resolved.
 #[inline]
+/// Makes a document title safe to use as a filename on all supported platforms.
+pub(crate) fn sanitize_file_stem(title: &str) -> String {
+    const INVALID: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
+
+    let mut stem: String = title
+        .chars()
+        .map(|character| {
+            if INVALID.contains(&character) || character.is_control() {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect();
+    stem = stem.trim().trim_matches('.').to_string();
+    if stem.is_empty() {
+        stem = String::from("document");
+    }
+
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.contains(&stem.to_ascii_uppercase().as_str()) {
+        stem.push('_');
+    }
+    stem
+}
+
 pub(crate) fn paths_abs_eq(
     first: impl AsRef<Path>,
     second: impl AsRef<Path>,

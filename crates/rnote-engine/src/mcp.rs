@@ -25,6 +25,10 @@ use std::time::Instant;
 pub fn default_ipc_socket_path() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".local/share/rnote"))
+        })
         .unwrap_or_else(std::env::temp_dir);
     base.join("rnote-mcp.sock")
 }
