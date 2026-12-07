@@ -357,7 +357,9 @@ impl PenBehaviour for Brush {
                                 } => {
                                     let delta = element.pos - *center;
                                     let dist = delta.length();
-                                    let scale = (dist / (*initial_dist).max(1.0)).clamp(0.2, 4.0);
+                                    // No upper bound: a shape may be dragged as
+                                    // large as needed. Only guard against zero.
+                                    let scale = (dist / (*initial_dist).max(1.0)).max(0.01);
                                     let raw_rot = if dist > 8.0 {
                                         delta.y.atan2(delta.x) - *initial_angle
                                     } else {
