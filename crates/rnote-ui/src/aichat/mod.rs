@@ -388,7 +388,15 @@ fn write_curl_auth_config(api_key: &str) -> anyhow::Result<CurlAuthConfigFile> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("rnote_curl_{}_{seq}.cfg", std::process::id()));
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(seq as u128);
+    let path = std::env::temp_dir().join(format!(
+        "rnote_curl_{}_{}_{unique}.cfg",
+        std::process::id(),
+        seq
+    ));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -524,6 +532,23 @@ fn send_chat_completion_http(
         anyhow::bail!("OpenRouter HTTP {code}");
     }
     parse_chat_completion_response(body)
+}
+
+/// Rough capability check: OCR requires a vision-capable model.
+fn is_vision_model(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    [
+        "vl",
+        "vision",
+        "gemini",
+        "gpt-4o",
+        "claude",
+        "pixtral",
+        "llava",
+        "omni",
+    ]
+    .iter()
+    .any(|marker| model.contains(marker))
 }
 
 /// Sends a rendered page to a vision-capable model and returns the transcript.
@@ -1614,7 +1639,13 @@ impl RnAiChatPanel {
                                                         let b64 = base64::engine::general_purpose::STANDARD
                                                             .encode(compact);
                                                         let api_key = cfg.api_key.clone();
-                                                        let model = cfg.model.clone();
+                                                        // Fall back to a known vision model so
+                                                        // OCR still works with a text-only chat model.
+                                                        let model = if is_vision_model(&cfg.model) {
+                                                            cfg.model.clone()
+                                                        } else {
+                                                            DEFAULT_MODELS[0].to_string()
+                                                        };
                                                         match blocking::unblock(move || {
                                                             send_ocr_http(&api_key, &model, &b64, &language)
                                                         })
@@ -1997,6 +2028,13 @@ mod tests {
         let parsed = super::parse_chat_completion_response(json).expect("response");
         assert_eq!(parsed.tool_calls.len(), 1);
         assert!(parsed.tool_calls[0].function.arguments.contains("hallo"));
+    }
+
+    #[test]
+    fn detects_vision_models() {
+        assert!(super::is_vision_model("nvidia/nemotron-3.5-super-vl:free"));
+        assert!(super::is_vision_model("google/gemini-2.5-flash"));
+        assert!(!super::is_vision_model("deepseek/deepseek-chat"));
     }
 
 }

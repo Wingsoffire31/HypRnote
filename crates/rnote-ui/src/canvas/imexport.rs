@@ -551,7 +551,8 @@ impl RnCanvas {
 
         let file_title = self.doc_title_display();
         let safe_stem = crate::utils::sanitize_file_stem(&file_title);
-        let pdf_file = pdf_dir.child(format!("{safe_stem}.pdf"));
+        let file_name = format!("{safe_stem}.pdf");
+        let pdf_file = pdf_dir.child(file_name);
 
         if let Err(e) = self
             .export_doc(&pdf_file, file_title, Some(doc_export_prefs))

@@ -1304,6 +1304,19 @@ impl RnCanvas {
             );
         };
 
+        /// Only a definite NotFound means the file was really removed. Permission
+        /// errors or a broken symlink must not make us drop the open document.
+        fn file_still_exists(path: &Path) -> bool {
+            match std::fs::metadata(path) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    warn!("Cannot check watched file '{}': {error}", path.display());
+                    true
+                }
+            }
+        }
+
         let event_handler = move |appwindow: &RnAppWindow,
                                   canvas: &RnCanvas,
                                   event: notify_debouncer_full::DebouncedEvent,
@@ -1363,7 +1376,7 @@ impl RnCanvas {
                     // An atomic save can emit rename events after the save
                     // completed (the debouncer waits up to a second). Only treat
                     // it as an external move when the file is really gone.
-                    if file_path.exists() {
+                    if file_still_exists(file_path) {
                         return;
                     }
                     canvas.set_unsaved_changes(true);
@@ -1387,7 +1400,7 @@ impl RnCanvas {
                     }
                     // Ignore late Remove events from an atomic save: the file
                     // was replaced a moment later, so it still exists.
-                    if file_path.exists() {
+                    if file_still_exists(file_path) {
                         return;
                     }
                     canvas.set_unsaved_changes(true);
