@@ -657,15 +657,16 @@ fn parse_blocks(input: &str) -> Vec<Block> {
             let l = lines[i];
             let lt = l.trim();
             if lt.is_empty()
-                || lt.starts_with("```")
-                || lt.starts_with("$$")
-                || lt.starts_with('>')
-                || (lt.starts_with('|')
-                    && i + 1 < lines.len()
-                    && is_table_separator(lines[i + 1].trim()))
-                || parse_heading(l).is_some()
-                || is_horizontal_rule(l)
-                || parse_list_item(l).is_some()
+                || (!para_lines.is_empty()
+                    && (lt.starts_with("```")
+                        || lt.starts_with("$$")
+                        || lt.starts_with('>')
+                        || (lt.starts_with('|')
+                            && i + 1 < lines.len()
+                            && is_table_separator(lines[i + 1].trim()))
+                        || parse_heading(l).is_some()
+                        || is_horizontal_rule(l)
+                        || parse_list_item(l).is_some()))
             {
                 break;
             }
@@ -1843,5 +1844,25 @@ let x = 1;
             i,
             Inline::Text { text, link: true, .. } if text == "HyprNote"
         )));
+    }
+
+    #[test]
+    fn mismatched_table_column_edit_with_unclosed_math_does_not_panic() {
+        let mut text = piet_cairo::CairoText::new();
+        let style = TextStyle::default();
+        let variants = [
+            "c)\n\n| $x_i$ | -1 | 0$3 | 3 |\n|---|---|---|---|\n| $P(X = x_i)$ | $\\frac{7}{16}$ | $\\frac{1}{4}$ | $\\frac{1}{4}$ | $\\frac{1}{16}$ |",
+            "c)\n\n| $x_i$ | -1 | 03 | 3 |\n|---|---|---|---|\n| $P(X = x_i)$ | $\\frac{7}{16}$ | $\\frac{1}{4}$ | $\\frac{1}{4}$ | $\\frac{1}{16}$ |",
+            "c)\n\n| $x_i$ | -1 | 0 | 3 | 3 |\n|---|---|---|---|\n| $P(X = x_i)$ | $\\frac{7}{16}$ | $\\frac{1}{4}$ | $\\frac{1}{4}$ | $\\frac{1}{16}$ |",
+            "c)\n\n| $x_i$ | -1 | 0 | 3 | 3 |\n|---|---|---|---|---|\n| $P(X = x_i)$ | $\\frac{7}{16}$ | $\\frac{1}{4}$ | $\\frac{1}{4}$ | $\\frac{1}{16}$ |",
+        ];
+        for v in variants {
+            let size = measure_markdown(&mut text, v, &style);
+            assert!(size.x > 0.0 && size.y > 0.0);
+            let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 400).unwrap();
+            let cx = cairo::Context::new(&surface).unwrap();
+            let mut piet_cx = piet_cairo::CairoRenderContext::new(&cx);
+            let _ = draw_markdown(&mut piet_cx, v, &style);
+        }
     }
 }
