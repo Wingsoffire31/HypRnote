@@ -942,10 +942,13 @@ impl Selector {
     /// Applies a handle drag in document space to a `Shape`, keeping rotated frames intact.
     pub(super) fn apply_shape_handle_drag(
         shape: &mut rnote_compose::Shape,
-        handle_index: usize,
+        handle_index: &mut usize,
         new_pos: Vector2,
         shift_held: bool,
     ) {
+        if !new_pos.is_finite() {
+            return;
+        }
         let snap_endpoint = |anchor: Vector2, target: Vector2| -> Vector2 {
             if !shift_held {
                 return target;
@@ -960,18 +963,38 @@ impl Selector {
         };
 
         match shape {
-            rnote_compose::Shape::Line(line) => match handle_index {
-                0 => line.start = snap_endpoint(line.end, new_pos),
-                1 => line.end = snap_endpoint(line.start, new_pos),
+            rnote_compose::Shape::Line(line) => match *handle_index {
+                0 => {
+                    let candidate = snap_endpoint(line.end, new_pos);
+                    if (candidate - line.end).length() > 1e-3 {
+                        line.start = candidate;
+                    }
+                }
+                1 => {
+                    let candidate = snap_endpoint(line.start, new_pos);
+                    if (candidate - line.start).length() > 1e-3 {
+                        line.end = candidate;
+                    }
+                }
                 _ => {}
             },
-            rnote_compose::Shape::Arrow(arrow) => match handle_index {
-                0 => arrow.start = snap_endpoint(arrow.tip, new_pos),
-                1 => arrow.tip = snap_endpoint(arrow.start, new_pos),
+            rnote_compose::Shape::Arrow(arrow) => match *handle_index {
+                0 => {
+                    let candidate = snap_endpoint(arrow.tip, new_pos);
+                    if (candidate - arrow.tip).length() > 1e-3 {
+                        arrow.start = candidate;
+                    }
+                }
+                1 => {
+                    let candidate = snap_endpoint(arrow.start, new_pos);
+                    if (candidate - arrow.start).length() > 1e-3 {
+                        arrow.tip = candidate;
+                    }
+                }
                 _ => {}
             },
             rnote_compose::Shape::Rectangle(rect) => {
-                if handle_index >= 4 {
+                if *handle_index >= 4 || rect.affine.matrix2.determinant().abs() < 1e-12 {
                     return;
                 }
                 let hx = rect.cuboid.half_extents[0];
@@ -982,7 +1005,7 @@ impl Selector {
                     Vector2::new(hx, hy),
                     Vector2::new(-hx, hy),
                 ];
-                let opp_local = local_corners[(handle_index + 2) % 4];
+                let opp_local = local_corners[(*handle_index + 2) % 4];
                 let local_drag = rect.affine.inverse().transform_point2(new_pos);
                 let new_half = Vector2::new(
                     ((local_drag.x - opp_local.x).abs() * 0.5).max(2.0),
@@ -992,41 +1015,48 @@ impl Selector {
                 let sign_y = if local_drag.y >= opp_local.y { 1.0 } else { -1.0 };
                 let opp_world = rect.affine.transform_point2(opp_local);
                 let local_center_shift = Vector2::new(sign_x * new_half.x, sign_y * new_half.y);
-                let rot_only = rect
-                    .affine
-                    .transform_vector2(local_center_shift);
+                let rot_only = rect.affine.transform_vector2(local_center_shift);
                 rect.cuboid.half_extents = new_half;
                 rect.affine.translation = opp_world + rot_only;
+                *handle_index = match (sign_x >= 0.0, sign_y >= 0.0) {
+                    (false, false) => 0,
+                    (true, false) => 1,
+                    (true, true) => 2,
+                    (false, true) => 3,
+                };
             }
             rnote_compose::Shape::Ellipse(ellipse) => {
+                if ellipse.affine.matrix2.determinant().abs() < 1e-12 {
+                    return;
+                }
                 let local = ellipse.affine.inverse().transform_point2(new_pos);
-                match handle_index {
+                match *handle_index {
                     0 => ellipse.radii[0] = local.x.abs().max(2.0),
                     1 => ellipse.radii[1] = local.y.abs().max(2.0),
                     _ => {}
                 }
             }
             rnote_compose::Shape::Polygon(poly) => {
-                if handle_index == 0 {
+                if *handle_index == 0 {
                     poly.start = new_pos;
-                } else if let Some(pt) = poly.path.get_mut(handle_index - 1) {
+                } else if let Some(pt) = poly.path.get_mut(*handle_index - 1) {
                     *pt = new_pos;
                 }
             }
             rnote_compose::Shape::Polyline(poly) => {
-                if handle_index == 0 {
+                if *handle_index == 0 {
                     poly.start = new_pos;
-                } else if let Some(pt) = poly.path.get_mut(handle_index - 1) {
+                } else if let Some(pt) = poly.path.get_mut(*handle_index - 1) {
                     *pt = new_pos;
                 }
             }
-            rnote_compose::Shape::QuadraticBezier(qb) => match handle_index {
+            rnote_compose::Shape::QuadraticBezier(qb) => match *handle_index {
                 0 => qb.start = new_pos,
                 1 => qb.cp = new_pos,
                 2 => qb.end = new_pos,
                 _ => {}
             },
-            rnote_compose::Shape::CubicBezier(cb) => match handle_index {
+            rnote_compose::Shape::CubicBezier(cb) => match *handle_index {
                 0 => cb.start = new_pos,
                 1 => cb.cp1 = new_pos,
                 2 => cb.cp2 = new_pos,
@@ -1058,7 +1088,7 @@ fn cancel_selection(selection: &[StrokeKey], engine_view: &mut EngineViewMut) ->
 mod tests {
     use super::*;
     use rnote_compose::Shape;
-    use rnote_compose::shapes::Line;
+    use rnote_compose::shapes::{Line, Shapeable};
 
     #[test]
     fn shape_edit_handles_moves_line_endpoints_cleanly() {
@@ -1069,11 +1099,53 @@ mod tests {
         let handles = Selector::shape_edit_handles(&shape);
         assert_eq!(handles, vec![Vector2::new(10.0, 20.0), Vector2::new(100.0, 20.0)]);
 
-        Selector::apply_shape_handle_drag(&mut shape, 1, Vector2::new(150.0, 40.0), false);
+        let mut handle_index = 1usize;
+        Selector::apply_shape_handle_drag(
+            &mut shape,
+            &mut handle_index,
+            Vector2::new(150.0, 40.0),
+            false,
+        );
         let Shape::Line(line) = shape else {
             panic!("expected line");
         };
         assert_eq!(line.start, Vector2::new(10.0, 20.0));
         assert_eq!(line.end, Vector2::new(150.0, 40.0));
+    }
+
+    #[test]
+    fn rectangle_handle_drag_mirrors_across_opposite_edge() {
+        use p2d::glamx::DAffine2;
+        use p2d::shape::Cuboid;
+        use rnote_compose::shapes::Rectangle;
+
+        let mut shape = Shape::Rectangle(Rectangle {
+            cuboid: Cuboid::new(Vector2::new(50.0, 50.0)),
+            affine: DAffine2::from_translation(Vector2::new(50.0, 50.0)),
+        });
+        let mut handle_index = 2usize; // (+50, +50) -> (100, 100); opposite corner 0 is (0, 0)
+        for target in [Vector2::new(-60.0, 100.0), Vector2::new(-80.0, -40.0)] {
+            Selector::apply_shape_handle_drag(&mut shape, &mut handle_index, target, false);
+        }
+        let Shape::Rectangle(rect) = shape else {
+            panic!("expected rectangle");
+        };
+        let bounds = rect.bounds();
+        assert!((bounds.mins.x - (-80.0)).abs() < 1e-6);
+        assert!((bounds.maxs.x - 0.0).abs() < 1e-6);
+        assert!((bounds.mins.y - (-40.0)).abs() < 1e-6);
+        assert!((bounds.maxs.y - 0.0).abs() < 1e-6);
+
+        // Singular affine must not panic or produce NaN.
+        let mut singular = Shape::Rectangle(Rectangle {
+            cuboid: Cuboid::new(Vector2::new(10.0, 10.0)),
+            affine: DAffine2::from_scale_angle_translation(
+                Vector2::new(0.0, 1.0),
+                0.0,
+                Vector2::ZERO,
+            ),
+        });
+        let mut idx = 0usize;
+        Selector::apply_shape_handle_drag(&mut singular, &mut idx, Vector2::new(50.0, 50.0), false);
     }
 }

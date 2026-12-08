@@ -115,13 +115,28 @@ mod imp {
                 }
             ));
 
-            let settings = gio::Settings::new(crate::config::APP_ID);
-            if settings
-                .settings_schema()
-                .is_some_and(|schema| schema.has_key("colorpicker-keep-rows"))
-            {
+            let settings = gio::SettingsSchemaSource::default().and_then(|schema_source| {
+                let schema = schema_source
+                    .lookup(crate::config::APP_ID, true)
+                    .or_else(|| {
+                        crate::config::APP_ID
+                            .strip_suffix(".Devel")
+                            .and_then(|release_id| schema_source.lookup(release_id, true))
+                    })
+                    .filter(|s| s.has_key("colorpicker-keep-rows"))?;
+                Some(gio::Settings::new_full(
+                    &schema,
+                    None::<&gio::SettingsBackend>,
+                    None,
+                ))
+            });
+            if let Some(settings) = settings {
                 let keep_button = self.keep_rows_button.get();
-                keep_button.set_active(settings.boolean("colorpicker-keep-rows"));
+                let keep_rows = settings.boolean("colorpicker-keep-rows");
+                keep_button.set_active(keep_rows);
+                if keep_rows {
+                    self.expand_rows_button.set_active(true);
+                }
                 keep_button.connect_active_notify(move |button| {
                     let _ = settings.set_boolean("colorpicker-keep-rows", button.is_active());
                 });

@@ -25,6 +25,9 @@ const MAX_ERROR: f64 = 0.11;
 /// Returns `None` when the stroke does not resemble a supported shape closely
 /// enough. The points are expected in document coordinates, in stroke order.
 pub fn fit_shape(points: &[Vector2]) -> Option<Shape> {
+    if points.iter().any(|p| !p.is_finite()) {
+        return None;
+    }
     let points = dedup_points(points, 0.5);
     if points.len() < 4 {
         return None;
@@ -32,11 +35,15 @@ pub fn fit_shape(points: &[Vector2]) -> Option<Shape> {
 
     let path_length = polyline_length(&points);
     let diag = bounding_diagonal(&points);
-    if path_length < MIN_PATH_LENGTH || diag < MIN_DIAGONAL {
+    if !path_length.is_finite()
+        || !diag.is_finite()
+        || path_length < MIN_PATH_LENGTH
+        || diag < MIN_DIAGONAL
+    {
         return None;
     }
 
-    let spacing = (diag / 96.0).clamp(1.5, 8.0);
+    let spacing = (diag / 96.0).max(1.5);
     let resampled = resample_polyline(&points, spacing);
     let fit_points = if resampled.len() >= 4 {
         &resampled[..]
@@ -104,21 +111,30 @@ fn dedup_points(points: &[Vector2], min_distance: f64) -> Vec<Vector2> {
 /// Resamples a polyline to approximately uniform arc-length spacing so slow
 /// pen movement does not skew centroids, covariances, or RMS errors.
 fn resample_polyline(points: &[Vector2], spacing: f64) -> Vec<Vector2> {
-    if points.len() < 2 || spacing <= 0.0 {
+    const MAX_RESAMPLED_POINTS: usize = 2048;
+
+    if points.len() < 2 || !spacing.is_finite() || spacing <= 0.0 {
         return points.to_vec();
     }
 
-    let mut result = Vec::with_capacity(points.len());
+    let mut result = Vec::with_capacity(points.len().min(MAX_RESAMPLED_POINTS));
     result.push(points[0]);
     let mut accumulated = 0.0;
     let mut prev = points[0];
 
-    for &curr in &points[1..] {
+    'outer: for &curr in &points[1..] {
         let mut seg = curr - prev;
         let mut seg_len = seg.length();
         while accumulated + seg_len >= spacing && seg_len > 1e-9 {
+            if result.len() >= MAX_RESAMPLED_POINTS {
+                break 'outer;
+            }
             let t = (spacing - accumulated) / seg_len;
             let next_pt = prev + seg * t;
+            // Guard against ULP stagnation at huge coordinates where spacing < ulp(prev).
+            if (next_pt - prev).length_squared() == 0.0 {
+                break;
+            }
             result.push(next_pt);
             prev = next_pt;
             seg = curr - prev;
@@ -129,7 +145,8 @@ fn resample_polyline(points: &[Vector2], spacing: f64) -> Vec<Vector2> {
         prev = curr;
     }
 
-    if let Some(&last) = points.last()
+    if result.len() < MAX_RESAMPLED_POINTS
+        && let Some(&last) = points.last()
         && result.last().is_none_or(|p| (last - *p).length() > 1e-6)
     {
         result.push(last);
@@ -1234,5 +1251,28 @@ mod tests {
         ]);
         let shape = fit_shape(&points).expect("arrow shape");
         assert!(matches!(shape, Shape::Arrow(_)), "got {shape:?}");
+    }
+
+    #[test]
+    fn fit_shape_handles_non_finite_and_huge_coordinates() {
+        let nan_points = vec![
+            Vector2::new(0.0, 0.0),
+            Vector2::new(f64::NAN, 10.0),
+            Vector2::new(20.0, 20.0),
+            Vector2::new(30.0, 30.0),
+        ];
+        assert!(fit_shape(&nan_points).is_none());
+
+        let huge_span: Vec<Vector2> = (0..10)
+            .map(|i| Vector2::new(i as f64 * 1e6, 0.0))
+            .collect();
+        let shape = fit_shape(&huge_span).expect("large line should fit quickly");
+        assert!(matches!(shape, Shape::Line(_)));
+
+        let ulp_stagnation: Vec<Vector2> = (0..10)
+            .map(|i| Vector2::new(1e17 + i as f64 * 100.0, 0.0))
+            .collect();
+        let _ = resample_polyline(&ulp_stagnation, 8.0);
+        let _ = fit_shape(&ulp_stagnation);
     }
 }

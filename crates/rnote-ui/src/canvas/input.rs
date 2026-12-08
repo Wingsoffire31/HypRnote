@@ -63,9 +63,14 @@ pub(crate) fn handle_pointer_controller_event(
     if is_stylus {
         stylus_active = gdk_event_type != gdk::EventType::ProximityOut;
     } else if stylus_active {
-        // A deliberate mouse click hands control back to the mouse.
+        // A deliberate mouse click or touch input hands control back from the stylus.
         match gdk_event_type {
-            gdk::EventType::ButtonPress | gdk::EventType::ButtonRelease => {
+            gdk::EventType::ButtonPress
+            | gdk::EventType::ButtonRelease
+            | gdk::EventType::TouchBegin
+            | gdk::EventType::TouchUpdate
+            | gdk::EventType::TouchEnd
+            | gdk::EventType::TouchCancel => {
                 stylus_active = false;
             }
             _ => return (glib::Propagation::Proceed, pen_state, stylus_active),
@@ -100,10 +105,11 @@ pub(crate) fn handle_pointer_controller_event(
             trace!("canvas event ButtonPress - gdk_button: {gdk_button}, is_stylus: {is_stylus}");
 
             if is_stylus {
-                if gdk_button == gdk::BUTTON_PRIMARY
-                    || gdk_button == gdk::BUTTON_SECONDARY
-                    || gdk_button == gdk::BUTTON_MIDDLE
-                {
+                if gdk_button == gdk::BUTTON_PRIMARY {
+                    handle_pen_event = true;
+                    handle_shortcut_key = true;
+                    pen_state = PenState::Down;
+                } else if gdk_button == gdk::BUTTON_SECONDARY || gdk_button == gdk::BUTTON_MIDDLE {
                     handle_pen_event = true;
                     handle_shortcut_key = true;
                 }

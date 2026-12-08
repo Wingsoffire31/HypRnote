@@ -454,7 +454,7 @@ impl Selector {
                         {
                             Selector::apply_shape_handle_drag(
                                 &mut ss.shape,
-                                *handle_index,
+                                handle_index,
                                 snapped_pos.unwrap_or(element.pos),
                                 shift_held,
                             );

@@ -77,7 +77,12 @@ impl Ellipse {
         let semiminor = (semimajor.powi(2) - d.powi(2)).max(0.0).sqrt();
         let vec = foci[1] - foci[0];
         let center = (foci[0] + foci[1]) * 0.5;
-        let angle = Vector2::X.angle_to(vec);
+        let angle = if vec.length_squared() > 1e-12 {
+            let a = Vector2::X.angle_to(vec);
+            if a.is_finite() { a } else { 0.0 }
+        } else {
+            0.0
+        };
         let semimajor = if !semimajor.is_finite() || semimajor == 0.0 {
             1.0
         } else {
@@ -134,5 +139,8 @@ mod tests {
         assert!(degen.radii.is_finite());
         assert!(degen.radii.x > 0.0);
         assert!(degen.radii.y > 0.0);
+        assert!(degen.affine.is_finite());
+        let bounds = degen.bounds();
+        assert!(bounds.mins.is_finite() && bounds.maxs.is_finite());
     }
 }

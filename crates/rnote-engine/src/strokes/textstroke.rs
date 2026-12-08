@@ -248,6 +248,19 @@ impl TextStyle {
             .font_family(&self.font_family)
             .unwrap_or(piet::FontFamily::SERIF);
 
+        let text_len = text.len();
+        let valid_ranges: Vec<(Range<usize>, TextAttribute)> = self
+            .ranged_text_attributes
+            .iter()
+            .filter(|attr| {
+                attr.range.start <= attr.range.end
+                    && attr.range.end <= text_len
+                    && text.is_char_boundary(attr.range.start)
+                    && text.is_char_boundary(attr.range.end)
+            })
+            .map(|attr| (attr.range.clone(), attr.attribute.clone()))
+            .collect();
+
         let mut text_layout_builder = piet_text
             .new_text_layout(text)
             .font(font_family, self.font_size)
@@ -266,18 +279,13 @@ impl TextStyle {
         // The cairo backend asserts for it in debug builds.
         //
         // see https://docs.rs/piet/latest/piet/trait.TextLayoutBuilder.html#tymethod.range_attribute
-        let mut ranged_text_attributes = self.ranged_text_attributes.clone();
-        ranged_text_attributes.sort_unstable_by_key(|first| first.range.start);
+        let mut ranged_text_attributes = valid_ranges;
+        ranged_text_attributes.sort_unstable_by_key(|(range, _)| range.start);
 
         // Apply ranged attributes
         for (range, piet_attr) in ranged_text_attributes
             .into_iter()
-            .filter_map(|ranged_attr| {
-                Some((
-                    ranged_attr.range,
-                    ranged_attr.attribute.try_into_piet(piet_text).ok()?,
-                ))
-            })
+            .filter_map(|(range, attr)| Some((range, attr.try_into_piet(piet_text).ok()?)))
         {
             text_layout_builder = text_layout_builder.range_attribute(range, piet_attr);
         }
@@ -323,7 +331,11 @@ impl TextStyle {
         let lines = self.lines(piet_text, text)?;
         let cur_line = piet::util::line_number_for_position(&lines, index);
 
-        Ok(lines[cur_line].to_owned())
+        lines
+            .get(cur_line)
+            .or_else(|| lines.last())
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Text layout returned no line metrics"))
     }
 
     pub fn cursor_hittest_position<T>(
@@ -826,24 +838,23 @@ impl TextStroke {
 
     /// Replace the attribute of the same type in the given range.
     pub fn replace_attr_for_range(&mut self, range: Range<usize>, text_attribute: TextAttribute) {
-        let (intersecting_attrs, mut retained_attrs) = get_intersecting_attrs_for_range(
-            &range,
-            self.text_style.ranged_text_attributes.clone(),
-        );
-        let truncated_attrs = remove_intersecting_attrs_in_range(
-            &range,
-            intersecting_attrs
-                .into_iter()
-                .filter(|attr| attr.attribute.same_variant(&text_attribute))
-                .collect(),
-        );
+        let (matching_attributes, mut non_matching_attrs): (Vec<_>, Vec<_>) = self
+            .text_style
+            .ranged_text_attributes
+            .clone()
+            .into_iter()
+            .partition(|attr| attr.attribute.same_variant(&text_attribute));
+        let (intersecting_attrs, retained_attrs) =
+            get_intersecting_attrs_for_range(&range, matching_attributes);
+        let truncated_attrs = remove_intersecting_attrs_in_range(&range, intersecting_attrs);
         self.text_style.ranged_text_attributes = {
-            retained_attrs.extend(truncated_attrs);
-            retained_attrs.push(RangedTextAttribute {
+            non_matching_attrs.extend(retained_attrs);
+            non_matching_attrs.extend(truncated_attrs);
+            non_matching_attrs.push(RangedTextAttribute {
                 range,
                 attribute: text_attribute,
             });
-            retained_attrs
+            non_matching_attrs
         };
     }
 
@@ -1167,5 +1178,40 @@ mod tests {
         stroke.move_cursor_line_end(&mut cursor);
         // Byte offset of "äöüß" is 8 (before "\n")
         assert_eq!(cursor.cur_cursor(), "äöüß".len());
+    }
+
+    #[test]
+    fn replace_attr_for_range_preserves_other_attribute_variants() {
+        let mut style = TextStyle::default();
+        style.ranged_text_attributes = vec![RangedTextAttribute {
+            range: 0..5,
+            attribute: TextAttribute::FontWeight(700),
+        }];
+        let mut stroke = TextStroke::new("hello world".to_string(), Vector2::ZERO, style);
+        stroke.replace_attr_for_range(0..5, TextAttribute::TextColor(Color::RED));
+        assert!(stroke.text_style.ranged_text_attributes.iter().any(|a| {
+            a.range == (0..5) && matches!(a.attribute, TextAttribute::FontWeight(700))
+        }));
+        assert!(stroke.text_style.ranged_text_attributes.iter().any(|a| {
+            a.range == (0..5) && matches!(a.attribute, TextAttribute::TextColor(_))
+        }));
+    }
+
+    #[test]
+    fn build_text_layout_ignores_out_of_bounds_and_non_boundary_attrs() {
+        let mut style = TextStyle::default();
+        style.ranged_text_attributes = vec![
+            RangedTextAttribute {
+                range: 1..3,
+                attribute: TextAttribute::FontWeight(700),
+            },
+            RangedTextAttribute {
+                range: 0..100,
+                attribute: TextAttribute::Underline(true),
+            },
+        ];
+        let mut piet_text = piet_cairo::CairoText::new();
+        let layout = style.build_text_layout(&mut piet_text, "äbc".to_string());
+        assert!(layout.is_ok());
     }
 }

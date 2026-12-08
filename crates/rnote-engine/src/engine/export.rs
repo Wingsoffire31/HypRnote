@@ -732,19 +732,31 @@ impl Engine {
         let (oneshot_sender, oneshot_receiver) = oneshot::channel::<anyhow::Result<Vec<u8>>>();
         let mut doc_pages_export_prefs = self.config.read().export_prefs.doc_pages_export_prefs;
         doc_pages_export_prefs.export_format = DocPagesExportFormat::Png;
-        doc_pages_export_prefs.bitmap_scalefactor = bitmap_scalefactor.clamp(0.1, 3.0);
-        let mut pages_contents = self.extract_pages_content(doc_pages_export_prefs.page_order);
+        let scale = if bitmap_scalefactor.is_finite() {
+            bitmap_scalefactor
+        } else {
+            0.5
+        };
+        doc_pages_export_prefs.bitmap_scalefactor = scale.clamp(0.1, 3.0);
+
+        let pages = crate::page_html::page_bounds_list(self);
+        let Some(&page_bounds) = pages.get(page_index) else {
+            let _ = oneshot_sender.send(Err(anyhow::anyhow!(
+                "page_index {page_index} out of range ({} pages)",
+                pages.len()
+            )));
+            return oneshot_receiver;
+        };
+        let keys = self
+            .store
+            .stroke_keys_as_rendered_intersecting_bounds(page_bounds);
+        let page_content = self
+            .stroke_content_from_sorted_keys(keys)
+            .with_bounds(page_bounds);
 
         rayon::spawn(move || {
-            let mut result = || -> anyhow::Result<Vec<u8>> {
-                if page_index >= pages_contents.len() {
-                    anyhow::bail!(
-                        "page_index {page_index} out of range ({} pages)",
-                        pages_contents.len()
-                    );
-                }
+            let result = || -> anyhow::Result<Vec<u8>> {
                 use p2d::bounding_volume::BoundingVolume;
-                let page_content = pages_contents.swap_remove(page_index);
                 let bounds = page_content
                     .bounds()
                     .ok_or_else(|| anyhow::anyhow!("Page {page_index} has no bounds."))?
@@ -1014,7 +1026,13 @@ impl Engine {
                     image::imageops::FilterType::Triangle,
                 );
                 let mut bytes: Cursor<Vec<u8>> = Cursor::new(Vec::new());
-                image.write_to(&mut bytes, image_format)?;
+                if image_format == image::ImageFormat::Jpeg {
+                    image::DynamicImage::ImageRgba8(image)
+                        .to_rgb8()
+                        .write_to(&mut bytes, image_format)?;
+                } else {
+                    image.write_to(&mut bytes, image_format)?;
+                }
                 Ok(Some(bytes.into_inner()))
             };
             if oneshot_sender.send(result()).is_err() {
@@ -1025,5 +1043,76 @@ impl Engine {
         });
 
         oneshot_receiver
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strokes::{Stroke, TextStroke};
+    use crate::strokes::textstroke::TextStyle;
+    use p2d::math::Vector2;
+
+    #[test]
+    fn export_doc_page_png_matches_list_pages_with_blank_middle_page() {
+        let mut engine = Engine::default();
+        let page_h = engine.document.config.format.height();
+        engine.store.insert_stroke(
+            Stroke::TextStroke(TextStroke::new(
+                "Page 0".to_string(),
+                Vector2::new(50.0, 50.0),
+                TextStyle::default(),
+            )),
+            None,
+        );
+        // Place second text on page 2, leaving page 1 completely blank.
+        engine.store.insert_stroke(
+            Stroke::TextStroke(TextStroke::new(
+                "Page 2".to_string(),
+                Vector2::new(50.0, page_h * 2.0 + 50.0),
+                TextStyle::default(),
+            )),
+            None,
+        );
+        let _ = engine.doc_resize_autoexpand();
+
+        let summaries = crate::page_html::list_pages_summary(&engine);
+        let page2_idx = summaries
+            .iter()
+            .find(|s| s.preview.contains("Page 2"))
+            .expect("page 2 summary")
+            .page_index;
+        assert!(page2_idx >= 2);
+
+        let png = futures::executor::block_on(engine.export_doc_page_png(page2_idx, 0.5))
+            .unwrap()
+            .unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+
+        // NaN scale falls back cleanly instead of failing Cairo.
+        let png_nan = futures::executor::block_on(engine.export_doc_page_png(0, f64::NAN))
+            .unwrap()
+            .unwrap();
+        assert!(png_nan.starts_with(&[0x89, b'P', b'N', b'G']));
+    }
+
+    #[test]
+    fn generate_thumbnail_jpeg_succeeds() {
+        let mut engine = Engine::default();
+        engine.store.insert_stroke(
+            Stroke::TextStroke(TextStroke::new(
+                "Thumb".to_string(),
+                Vector2::new(50.0, 50.0),
+                TextStyle::default(),
+            )),
+            None,
+        );
+        let bytes = futures::executor::block_on(
+            engine.generate_thumbnail(128, SelectionExportFormat::Jpeg),
+        )
+        .unwrap()
+        .unwrap()
+        .expect("jpeg thumbnail");
+        assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
     }
 }

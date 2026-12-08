@@ -311,11 +311,12 @@ fn color_to_arr(c: Color) -> [f64; 4] {
 }
 
 fn arr_to_color(a: [f64; 4]) -> Color {
+    let chan = |v: f64, fallback: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { fallback };
     Color::new(
-        a[0].clamp(0.0, 1.0),
-        a[1].clamp(0.0, 1.0),
-        a[2].clamp(0.0, 1.0),
-        a[3].clamp(0.0, 1.0),
+        chan(a[0], 0.0),
+        chan(a[1], 0.0),
+        chan(a[2], 0.0),
+        chan(a[3], 1.0),
     )
 }
 
@@ -848,12 +849,10 @@ pub fn apply_mutation(
             pattern,
             pattern_size,
         } => {
-            if let Some(c) = color {
-                engine.document.config.background.color = arr_to_color(c);
-            }
-            if let Some(pat) = pattern {
-                use crate::document::background::PatternStyle;
-                engine.document.config.background.pattern = match pat.as_str() {
+            use crate::document::background::PatternStyle;
+
+            let parsed_pattern = if let Some(pat) = pattern {
+                Some(match pat.as_str() {
                     "none" => PatternStyle::None,
                     "lines" => PatternStyle::Lines,
                     "grid" => PatternStyle::Grid,
@@ -861,13 +860,26 @@ pub fn apply_mutation(
                     other => anyhow::bail!(
                         "Unsupported background pattern '{other}' (expected none|lines|grid|dots)"
                     ),
-                };
-            }
-            if let Some([pw, ph]) = pattern_size {
+                })
+            } else {
+                None
+            };
+            let parsed_pattern_size = if let Some([pw, ph]) = pattern_size {
                 ensure_finite(pw, "pattern_size[0]")?;
                 ensure_finite(ph, "pattern_size[1]")?;
-                engine.document.config.background.pattern_size =
-                    Vector2::new(pw.max(4.0), ph.max(4.0));
+                Some(Vector2::new(pw.max(4.0), ph.max(4.0)))
+            } else {
+                None
+            };
+
+            if let Some(c) = color {
+                engine.document.config.background.color = arr_to_color(c);
+            }
+            if let Some(pat) = parsed_pattern {
+                engine.document.config.background.pattern = pat;
+            }
+            if let Some(ps) = parsed_pattern_size {
+                engine.document.config.background.pattern_size = ps;
             }
             widget_flags |= engine.background_rendering_regenerate();
             widget_flags.resize = true;
@@ -1019,7 +1031,7 @@ pub fn replace_rendered_stroke(
     {
         anyhow::bail!("Stroke {old_stroke_id} not found or has been deleted");
     }
-    engine.store.set_trashed(old_key, true);
+    engine.store.set_trashed_keys(&[old_key], true);
     insert_rendered_stroke(engine, stroke)
 }
 
@@ -1745,5 +1757,75 @@ mod tests {
         );
         let plan = crate::page_html::prepare_page_html_sync(&engine, page_idx, &edited).unwrap();
         assert!(plan.removed_stroke_ids.is_empty());
+    }
+
+    #[test]
+    fn parse_hex_color_rejects_multibyte_utf8_without_panicking() {
+        let mut engine = Engine::default();
+        for color in ["#aäbcd", "#🎨ab", "#🎨🎨"] {
+            let html = format!(
+                "<div data-rnote-type=\"text\" data-x=\"50\" data-y=\"50\" data-color=\"{color}\">Hi</div>"
+            );
+            let res = crate::page_html::sync_page_html(&mut engine, 0, &html);
+            assert!(res.is_ok(), "must not panic for color {color}");
+        }
+    }
+
+    #[test]
+    fn page_html_sync_rejects_nan_coords_and_ignores_deleted_artifact_replacement() {
+        let mut engine = Engine::default();
+        let res = execute_engine_tool(
+            &mut engine,
+            "rnote_add_html_graphic",
+            &serde_json::json!({
+                "html": "<svg width=\"80\" height=\"40\"><rect width=\"80\" height=\"40\" fill=\"blue\"/></svg>",
+                "x": 20.0,
+                "y": 20.0,
+                "width": 80.0,
+                "height": 40.0
+            }),
+        )
+        .unwrap();
+        let old_id = res.0["affected_stroke_ids"][0].as_u64().unwrap();
+        let page_idx = crate::page_html::list_pages_summary(&engine)
+            .into_iter()
+            .find(|s| s.artifact_count > 0)
+            .expect("page with artifact")
+            .page_index;
+        let html = crate::page_html::export_page_html(&engine, page_idx, false).unwrap();
+        let edited = html.replace("<rect width=\"80\"", "<rect width=\"60\"");
+        let plan = crate::page_html::prepare_page_html_sync(&engine, page_idx, &edited).unwrap();
+        let rendered = crate::page_html::render_plan_artifacts(&plan).unwrap();
+        assert_eq!(rendered.len(), 1);
+
+        // User deletes the artifact before commit arrives.
+        let old_key = u64_to_key(old_id);
+        engine.store.set_trashed_keys(&[old_key], true);
+        let (commit_res, _) =
+            crate::page_html::commit_page_html_sync(&mut engine, plan, rendered).unwrap();
+        assert_eq!(commit_res.stroke_count, 0);
+
+        // NaN/Inf coords in page HTML must fall back to finite coords.
+        let nan_html = "<div data-rnote-type=\"text\" data-x=\"NaN\" data-y=\"inf\">Safe</div>";
+        let _ = crate::page_html::sync_page_html(&mut engine, page_idx, nan_html).unwrap();
+        let ctx = inspect_engine(&engine);
+        assert_eq!(ctx.stroke_count, 1);
+        assert!(ctx.strokes[0].bounds.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn set_background_invalid_pattern_does_not_partially_mutate_color() {
+        let mut engine = Engine::default();
+        let orig_color = engine.document.config.background.color;
+        let res = apply_mutation(
+            &mut engine,
+            McpMutation::SetBackground {
+                color: Some([0.2, 0.3, 0.4, 1.0]),
+                pattern: Some("invalid_pattern".to_string()),
+                pattern_size: None,
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(engine.document.config.background.color, orig_color);
     }
 }

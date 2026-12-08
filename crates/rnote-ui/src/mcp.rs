@@ -84,7 +84,7 @@ pub(crate) fn start_ipc_server(app_weak: glib::WeakRef<RnApp>) {
             if let Some(parent) = sock_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
                 #[cfg(unix)]
-                {
+                if parent != std::env::temp_dir() {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
                 }
@@ -146,6 +146,8 @@ fn handle_client(
     stream: std::os::unix::net::UnixStream,
     tx: futures::channel::mpsc::UnboundedSender<IpcJob>,
 ) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let Ok(reader_stream) = stream.try_clone() else {
         return;
     };
@@ -153,7 +155,12 @@ fn handle_client(
     let mut writer = stream;
     let mut line = String::new();
 
-    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+    loop {
+        reader.set_limit(MAX_REQUEST_BYTES);
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
         let trimmed = line.trim();
         if !trimmed.is_empty() {
             let response = match serde_json::from_str::<McpIpcRequest>(trimmed) {
@@ -284,7 +291,7 @@ async fn handle_request_on_main(
             };
             let mut prefs = DocPagesExportPrefs::default();
             prefs.export_format = DocPagesExportFormat::Png;
-            if let Some(scale) = bitmap_scalefactor {
+            if let Some(scale) = bitmap_scalefactor.filter(|s| s.is_finite()) {
                 prefs.bitmap_scalefactor = scale.clamp(0.25, 3.0);
             }
             let rx = {
@@ -317,7 +324,10 @@ async fn handle_request_on_main(
                 Ok(c) => c,
                 Err(e) => return McpIpcResponse::err(e),
             };
-            let scale = bitmap_scalefactor.unwrap_or(0.5).clamp(0.1, 3.0);
+            let scale = bitmap_scalefactor
+                .filter(|s| s.is_finite())
+                .unwrap_or(0.5)
+                .clamp(0.1, 3.0);
             let rx = {
                 let Ok(engine) = canvas.try_engine_ref() else {
                     return McpIpcResponse::err("Canvas engine is currently busy");
@@ -587,6 +597,17 @@ async fn handle_request_on_main(
             name,
             args,
         } => {
+            if matches!(
+                name.as_str(),
+                "rnote_add_html_graphic"
+                    | "rnote_update_html_graphic"
+                    | "rnote_edit_page"
+                    | "rnote_write_page"
+            ) {
+                return McpIpcResponse::err(format!(
+                    "Tool '{name}' renders HTML asynchronously and must be invoked via MutateTab"
+                ));
+            }
             let canvas = match resolve_tab(&app, tab_index) {
                 Ok(c) => c,
                 Err(e) => return McpIpcResponse::err(e),
@@ -607,7 +628,11 @@ async fn handle_request_on_main(
             };
             match outcome {
                 Ok((res, widget_flags)) => {
+                    let should_redraw = widget_flags.redraw || widget_flags.store_modified;
                     canvas.emit_handle_widget_flags(widget_flags);
+                    if should_redraw {
+                        canvas.queue_draw();
+                    }
                     McpIpcResponse::ok(res)
                 }
                 Err(e) => McpIpcResponse::err(format!("Tool execution failed: {e}")),

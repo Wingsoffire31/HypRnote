@@ -323,6 +323,9 @@ impl Stroke {
         offset: Vector2,
         target_dpi: f64,
     ) -> Result<(Self, StrokeLayer), anyhow::Error> {
+        if !target_dpi.is_finite() || target_dpi <= 0.0 || !offset.is_finite() {
+            return Err(anyhow::anyhow!("Invalid target_dpi or offset in xopp stroke"));
+        }
         let mut widths: Vec<f64> = stroke
             .width
             .into_iter()
@@ -342,6 +345,11 @@ impl Stroke {
 
         if widths.is_empty() {
             return Err(anyhow::anyhow!("Stroke has empty widths vector."));
+        }
+        if !widths.iter().all(|w| w.is_finite()) || !coords.iter().all(|c| c.is_finite()) {
+            return Err(anyhow::anyhow!(
+                "Xopp stroke contains non-finite width or coordinate values."
+            ));
         }
 
         let mut smooth_options = SmoothOptions::default();
@@ -365,14 +373,11 @@ impl Stroke {
             }
         };
 
-        if widths.is_empty() {
-            return Err(anyhow::anyhow!(
-                "Xopp stroke is missing required width values"
-            ));
-        }
-
         // remove the first element, which will be the stroke width.
         let mut stroke_width = widths.remove(0);
+        if !stroke_width.is_finite() || stroke_width <= 0.0 {
+            stroke_width = 1.0;
+        }
 
         // extract the maximum width ( the widths in xournal++'s format are not relative to the stroke width).
         let max_width = widths.iter().copied().reduce(f64::max);
@@ -416,6 +421,18 @@ impl Stroke {
         offset: Vector2,
         target_dpi: f64,
     ) -> Result<Self, anyhow::Error> {
+        if !target_dpi.is_finite()
+            || target_dpi <= 0.0
+            || !offset.is_finite()
+            || !xopp_image.left.is_finite()
+            || !xopp_image.top.is_finite()
+            || !xopp_image.right.is_finite()
+            || !xopp_image.bottom.is_finite()
+        {
+            return Err(anyhow::anyhow!(
+                "Xopp image contains non-finite dimensions or dpi"
+            ));
+        }
         let bounds = Aabb::new_positive(
             Vector2::new(
                 crate::utils::convert_value_dpi(

@@ -13,11 +13,14 @@
 - Collapse `GtkRevealer` side panels to `0 px` by starting with `visible="false"` in `.ui` and syncing `visible` to `notify::reveal-child` / `notify::child-revealed` when `!reveals_child() && !is_child_revealed()`.
 - Forward window-level `<Ctrl>v` (`win.clipboard-paste`) to `focus.activate_action("clipboard.paste", None)` when `GtkWindowExt::focus` is a `gtk4::Editable` or `gtk4::TextView` so sidebar/dialog inputs paste normally.
 - Guard canvas click-to-open tools (`HtmlArtifactTool`) with `down_pos` presence, click-distance threshold, `stroke.hitboxes()` hit-testing, and a `thread_local!` single-window weak ref.
+- Pre-check OpenRouter JSON payload size (`MAX_OPENROUTER_PAYLOAD_BYTES` < 8 MB) before spawning `curl` in `RnAiChatPanel`, trim `image_url` / oversized `tool` outputs with a `SYSTEM NOTICE`, support cancellation via `AtomicBool` + `generation` counter (and Stop button), and retry transient HTTP/timeout errors asynchronously with `glib::timeout_future`.
 
 ## Engine, Geometry & Text Invariants (`rnote-engine`)
 - Guard `NaN`/non-finite/`<= 0.0` dimensions before `.clamp()` or division, use `Aabb::new_positive()` for external coordinates (e.g. `.xopp`), and convert `Rgba8` to `Rgb8` before `JpegEncoder`.
 - Call `remove_attrs_for_range()` and clamp shifted ranges to `from_pos` when deleting text in `TextStroke` so `ranged_text_attributes` stay on valid UTF-8 char boundaries.
 - Update `key_tree` and mark `rendering_dirty` whenever mutating stroke positions directly in `StrokeStore`.
+- Guard `markdown::parse_blocks` paragraph fallthrough with `!para_lines.is_empty()` before breaking on block-starters (such as `|` + table separator when header/separator column counts mismatch) so `parse_blocks` always advances `i` and never infinite-loops.
+- Render single-page PNGs (`export_doc_page_png`) directly via `Image::gen_with_cairo` + `StrokeContent::draw_to_cairo` rather than `gen_svg() -> usvg::simplify() -> gen_image()`, because `usvg::simplify()` drops embedded PDF/PNG `<image>` elements.
 
 ## Engine, MCP & Built-in AI Parity
 - Register new document/stroke tools in `rnote_engine::mcp` (`McpMutation`, `openai_tools_schema()`, `execute_engine_tool()`) so both `rnote-cli` MCP and the built-in OpenRouter `RnAiChatPanel` share one unified tool implementation.

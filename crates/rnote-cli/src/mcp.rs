@@ -663,8 +663,7 @@ async fn call_tool(name: &str, args: Value) -> anyhow::Result<Vec<Value>> {
         }
         "rnote_add_html_graphic" => {
             let html = if let Some(p) = args.get("html_file_path").and_then(Value::as_str) {
-                std::fs::read_to_string(p)
-                    .map_err(|e| anyhow::anyhow!("Failed to read html_file_path '{p}': {e}"))?
+                read_html_file_safe(p)?
             } else {
                 req_str(&args, "html")?
             };
@@ -759,11 +758,12 @@ async fn call_tool(name: &str, args: Value) -> anyhow::Result<Vec<Value>> {
         | "rnote_list_html_graphics"
         | "rnote_get_html_graphic" => execute_engine_query(name, &args).await,
         "rnote_edit_page" => {
-            let page_index = args
+            let page_index_u64 = args
                 .get("page_index")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| anyhow::anyhow!("Missing 'page_index' parameter"))?
-                as usize;
+                .ok_or_else(|| anyhow::anyhow!("Missing 'page_index' parameter"))?;
+            let page_index = usize::try_from(page_index_u64)
+                .map_err(|_| anyhow::anyhow!("'page_index' out of range"))?;
             let target = req_str(&args, "target")?;
             let replacement = req_str(&args, "replacement")?;
             execute_mutation(
@@ -777,11 +777,12 @@ async fn call_tool(name: &str, args: Value) -> anyhow::Result<Vec<Value>> {
             .await
         }
         "rnote_write_page" => {
-            let page_index = args
+            let page_index_u64 = args
                 .get("page_index")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| anyhow::anyhow!("Missing 'page_index' parameter"))?
-                as usize;
+                .ok_or_else(|| anyhow::anyhow!("Missing 'page_index' parameter"))?;
+            let page_index = usize::try_from(page_index_u64)
+                .map_err(|_| anyhow::anyhow!("'page_index' out of range"))?;
             let html = req_str(&args, "html")?;
             execute_mutation(&args, McpMutation::WritePage { page_index, html }).await
         }
@@ -791,11 +792,7 @@ async fn call_tool(name: &str, args: Value) -> anyhow::Result<Vec<Value>> {
                 .and_then(Value::as_u64)
                 .ok_or_else(|| anyhow::anyhow!("Missing 'stroke_id' parameter"))?;
             let html = if let Some(p) = args.get("html_file_path").and_then(Value::as_str) {
-                Some(
-                    std::fs::read_to_string(p).map_err(|e| {
-                        anyhow::anyhow!("Failed to read html_file_path '{p}': {e}")
-                    })?,
-                )
+                Some(read_html_file_safe(p)?)
             } else {
                 args.get("html").and_then(Value::as_str).map(ToOwned::to_owned)
             };
@@ -1005,6 +1002,33 @@ fn send_ipc(_req: McpIpcRequest) -> anyhow::Result<Value> {
     )
 }
 
+fn read_html_file_safe(path_str: &str) -> anyhow::Result<String> {
+    const MAX_HTML_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    let path = Path::new(path_str);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if !matches!(ext.as_deref(), Some("html" | "htm" | "svg")) {
+        anyhow::bail!(
+            "html_file_path '{path_str}' must point to a .html, .htm, or .svg file"
+        );
+    }
+    let meta = std::fs::metadata(path)
+        .map_err(|e| anyhow::anyhow!("Failed to inspect html_file_path '{path_str}': {e}"))?;
+    if !meta.is_file() {
+        anyhow::bail!("html_file_path '{path_str}' is not a regular file");
+    }
+    if meta.len() > MAX_HTML_FILE_BYTES {
+        anyhow::bail!(
+            "html_file_path '{path_str}' exceeds 4 MiB limit ({} bytes)",
+            meta.len()
+        );
+    }
+    std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("Failed to read html_file_path '{path_str}': {e}"))
+}
+
 fn req_str(args: &Value, key: &str) -> anyhow::Result<String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -1088,5 +1112,29 @@ mod tests {
 
             let _ = std::fs::remove_file(&file_path);
         });
+    }
+
+    #[test]
+    fn read_html_file_safe_rejects_non_html_and_accepts_html_svg() {
+        let dir = std::env::temp_dir().join(format!("rnote_html_safe_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let json_path = dir.join("secret.json");
+        let html_path = dir.join("card.html");
+        let svg_path = dir.join("icon.svg");
+        std::fs::write(&json_path, r#"{"api_key":"secret"}"#).unwrap();
+        std::fs::write(&html_path, "<div>ok</div>").unwrap();
+        std::fs::write(&svg_path, "<svg/>").unwrap();
+
+        assert!(read_html_file_safe(json_path.to_str().unwrap()).is_err());
+        assert!(read_html_file_safe("/etc/passwd").is_err());
+        assert_eq!(
+            read_html_file_safe(html_path.to_str().unwrap()).unwrap(),
+            "<div>ok</div>"
+        );
+        assert_eq!(
+            read_html_file_safe(svg_path.to_str().unwrap()).unwrap(),
+            "<svg/>"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

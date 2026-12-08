@@ -328,7 +328,9 @@ impl PenBehaviour for Brush {
                                             _ => None,
                                         };
                                         if let Some((start, end_mut)) = endpoints {
-                                            if let Some(target) = snap_target {
+                                            if let Some(target) = snap_target
+                                                && (target.pos - start).length() > 1e-3
+                                            {
                                                 *end_mut = target.pos;
                                                 *indicator_pos = Some(target.pos);
                                                 *snapped_to_existing = true;

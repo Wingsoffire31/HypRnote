@@ -94,10 +94,12 @@ mod imp {
         pub(crate) output_file_expect_write: Cell<bool>,
         pub(crate) output_file_expect_write_gen: Cell<u64>,
         pub(crate) save_in_progress: Cell<bool>,
+        pub(crate) save_pending: RefCell<Option<gio::File>>,
         pub(crate) pdf_sync_in_progress: Cell<bool>,
         /// A save arrived while a PDF export was running.
         pub(crate) pdf_sync_pending: Cell<bool>,
         pub(crate) unsaved_changes: Cell<bool>,
+        pub(crate) unsaved_changes_gen: Cell<u64>,
         pub(crate) empty: Cell<bool>,
         pub(crate) touch_drawing: Cell<bool>,
         pub(crate) show_drawing_cursor: Cell<bool>,
@@ -205,9 +207,11 @@ mod imp {
                 output_file_expect_write: Cell::new(false),
                 output_file_expect_write_gen: Cell::new(0),
                 save_in_progress: Cell::new(false),
+                save_pending: RefCell::new(None),
                 pdf_sync_in_progress: Cell::new(false),
                 pdf_sync_pending: Cell::new(false),
                 unsaved_changes: Cell::new(false),
+                unsaved_changes_gen: Cell::new(0),
                 empty: Cell::new(true),
                 touch_drawing: Cell::new(false),
                 show_drawing_cursor: Cell::new(false),
@@ -866,6 +870,17 @@ impl RnCanvas {
         self.set_property("output-file", output_file.to_value());
     }
 
+    /// Sets the output file when loading an existing `.rnote` file without
+    /// overwriting its persisted PDF export folder with a stale untitled tab value.
+    pub(crate) fn set_output_file_from_load(&self, output_file: Option<gio::File>) {
+        self.imp().last_export_pdf_dir.replace(
+            output_file
+                .as_ref()
+                .and_then(imexport::load_doc_pdf_export_dir),
+        );
+        self.set_property("output-file", output_file.to_value());
+    }
+
     #[allow(unused)]
     pub(crate) fn output_file_expect_write(&self) -> bool {
         self.imp().output_file_expect_write.get()
@@ -895,6 +910,11 @@ impl RnCanvas {
 
     #[allow(unused)]
     pub(crate) fn set_unsaved_changes(&self, unsaved_changes: bool) {
+        if unsaved_changes {
+            let imp = self.imp();
+            imp.unsaved_changes_gen
+                .set(imp.unsaved_changes_gen.get().wrapping_add(1));
+        }
         if self.imp().unsaved_changes.get() != unsaved_changes {
             self.set_property("unsaved-changes", unsaved_changes.to_value());
         }
@@ -1344,17 +1364,23 @@ impl RnCanvas {
                     else {
                         return;
                     };
-                    if !crate::utils::paths_abs_eq(file_path, from_path).unwrap_or(false) {
-                        return;
+                    if crate::utils::paths_abs_eq(file_path, from_path).unwrap_or(false) {
+                        // Only when the new path is known we can update the output file
+                        canvas.set_output_file(Some(gio::File::for_path(to_path)));
+                    } else if crate::utils::paths_abs_eq(file_path, to_path).unwrap_or(false)
+                        && !canvas.output_file_expect_write()
+                    {
+                        dispatch_toast_reload_modified_file(appwindow, canvas);
                     }
-                    // Only when the new path is known we can update the output file
-                    canvas.set_output_file(Some(gio::File::for_path(to_path)));
                 }
                 EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
                     let Some(event_path) = event.paths.first() else {
                         return;
                     };
                     if !crate::utils::paths_abs_eq(file_path, event_path).unwrap_or(false) {
+                        return;
+                    }
+                    if canvas.output_file_expect_write() {
                         return;
                     }
                     dispatch_toast_reload_modified_file(appwindow, canvas);

@@ -1098,4 +1098,34 @@ mod shape_hitbox_tests {
             "reloaded shape stroke was not erased"
         );
     }
+
+    #[test]
+    fn deserialized_single_dot_brushstroke_is_erasable() {
+        use crate::strokes::BrushStroke;
+        use rnote_compose::PenPath;
+
+        let path = PenPath::new(Element::new(Vector2::new(150.0, 150.0), 0.5));
+        let stroke = Stroke::BrushStroke(BrushStroke::from_penpath(
+            path,
+            rnote_compose::Style::default(),
+        ));
+        let value = ijson::to_value(&stroke).expect("serialize");
+        let stroke: Stroke = ijson::from_value(&value).expect("deserialize");
+
+        let mut engine = Engine::default();
+        let key = engine.store.insert_stroke(stroke, None);
+        let _ = engine.change_pen_style(PenStyle::Eraser);
+        let _ = engine.handle_pen_event(
+            PenEvent::Down {
+                element: Element::new(Vector2::new(150.0, 150.0), 0.5),
+                modifier_keys: HashSet::new(),
+            },
+            None,
+            Instant::now(),
+        );
+        assert!(
+            engine.store.trashed(key).unwrap_or(false),
+            "reloaded single-dot brushstroke was not erased"
+        );
+    }
 }

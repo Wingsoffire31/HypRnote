@@ -159,7 +159,7 @@ impl RnCanvas {
         };
         let _ = &mut widget_flags;
 
-        self.set_output_file(file_path.map(gio::File::for_path));
+        self.set_output_file_from_load(file_path.map(gio::File::for_path));
         self.dismiss_output_file_modified_toast();
         self.set_unsaved_changes(false);
         self.set_empty(false);
@@ -426,13 +426,15 @@ impl RnCanvas {
             .ok_or_else(|| anyhow::anyhow!("Could not get a path for file: `{file:?}`."))?;
 
         if self.save_in_progress() {
-            debug!("Saving document is already in progress, skipping..");
+            debug!("Saving document is already in progress, queueing follow-up save..");
+            self.imp().save_pending.replace(Some(file.clone()));
             return Ok(false);
         }
         self.set_save_in_progress(true);
         let mut save_guard = SaveInProgressGuard::new(self, true);
         debug!("Saving document to {}..", filepath.display());
 
+        let start_unsaved_gen = self.imp().unsaved_changes_gen.get();
         let basename = file
             .basename()
             .ok_or_else(|| anyhow::anyhow!("Could not retrieve basename for file: `{file:?}`."))?;
@@ -492,7 +494,9 @@ impl RnCanvas {
                 }
             });
         }
-        self.set_unsaved_changes(false);
+        if self.imp().unsaved_changes_gen.get() == start_unsaved_gen {
+            self.set_unsaved_changes(false);
+        }
         self.set_save_in_progress(false);
         if let Err(err) = self.discard_draft() {
             error!(
@@ -501,7 +505,16 @@ impl RnCanvas {
             );
         };
 
-        if let Some(pdf_dir) = self.last_export_pdf_dir() {
+        if let Some(pending_file) = self.imp().save_pending.borrow_mut().take() {
+            let canvas_weak = self.downgrade();
+            glib::spawn_future_local(async move {
+                if let Some(canvas) = canvas_weak.upgrade()
+                    && let Err(e) = canvas.save_document_to_file(&pending_file).await
+                {
+                    error!("Queued follow-up save failed, Err: {e:?}");
+                }
+            });
+        } else if let Some(pdf_dir) = self.last_export_pdf_dir() {
             let canvas_weak = self.downgrade();
             glib::spawn_future_local(async move {
                 if let Some(canvas) = canvas_weak.upgrade() {
@@ -523,15 +536,16 @@ impl RnCanvas {
         if pdf_dir.path().is_none_or(|p| !p.is_dir()) {
             return;
         }
-        struct ResetGuard(glib::WeakRef<RnCanvas>, gio::File);
+        struct ResetGuard(glib::WeakRef<RnCanvas>);
         impl Drop for ResetGuard {
             fn drop(&mut self) {
                 let Some(canvas) = self.0.upgrade() else {
                     return;
                 };
                 canvas.imp().pdf_sync_in_progress.set(false);
-                if canvas.imp().pdf_sync_pending.replace(false) {
-                    let dir = self.1.clone();
+                if canvas.imp().pdf_sync_pending.replace(false)
+                    && let Some(dir) = canvas.last_export_pdf_dir()
+                {
                     glib::spawn_future_local(async move {
                         canvas.sync_assigned_pdf(&dir).await;
                     });
@@ -540,7 +554,7 @@ impl RnCanvas {
         }
         self.imp().pdf_sync_in_progress.set(true);
         self.imp().pdf_sync_pending.set(false);
-        let _guard = ResetGuard(self.downgrade(), pdf_dir.clone());
+        let _guard = ResetGuard(self.downgrade());
 
         let mut doc_export_prefs = self
             .root()
@@ -553,11 +567,17 @@ impl RnCanvas {
         let safe_stem = crate::utils::sanitize_file_stem(&file_title);
         let file_name = format!("{safe_stem}.pdf");
         let pdf_file = pdf_dir.child(file_name);
+        let Some(pdf_path) = pdf_file.path() else {
+            return;
+        };
 
-        if let Err(e) = self
-            .export_doc(&pdf_file, file_title, Some(doc_export_prefs))
-            .await
-        {
+        let export_bytes = self.engine_ref().export_doc(file_title, Some(doc_export_prefs));
+        let write_res = async {
+            let bytes = export_bytes.await??;
+            crate::utils::atomic_save_to_file_future(&pdf_path, bytes).await
+        }
+        .await;
+        if let Err(e) = write_res {
             error!("Syncing PDF to '{}' failed, Err: {e:?}", pdf_file.uri());
         } else {
             debug!("Synced PDF to '{}'", pdf_file.uri());

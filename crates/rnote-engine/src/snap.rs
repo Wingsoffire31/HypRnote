@@ -221,7 +221,9 @@ pub fn snap_shape_to_store(
     let mut indicator = None;
     match &mut shape {
         Shape::Line(line) => {
-            if let Some(target) = find_snap_point(store, exclude_key, line.start, radius) {
+            if let Some(target) = find_snap_point(store, exclude_key, line.start, radius)
+                && (target.pos - line.end).length() > 1e-3
+            {
                 line.start = target.pos;
                 indicator = Some(target.pos);
             }
@@ -233,7 +235,9 @@ pub fn snap_shape_to_store(
             }
         }
         Shape::Arrow(arrow) => {
-            if let Some(target) = find_snap_point(store, exclude_key, arrow.start, radius) {
+            if let Some(target) = find_snap_point(store, exclude_key, arrow.start, radius)
+                && (target.pos - arrow.tip).length() > 1e-3
+            {
                 arrow.start = target.pos;
                 indicator = Some(target.pos);
             }

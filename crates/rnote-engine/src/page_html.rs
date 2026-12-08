@@ -105,6 +105,9 @@ fn color_to_hex(c: rnote_compose::Color) -> String {
 
 fn parse_hex_color(s: &str) -> Option<[f64; 4]> {
     let hex = s.trim().strip_prefix('#')?;
+    if !hex.is_ascii() {
+        return None;
+    }
     if hex.len() == 6 {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()? as f64 / 255.0;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()? as f64 / 255.0;
@@ -459,11 +462,12 @@ fn u64_to_stroke_key(id: u64) -> StrokeKey {
 }
 
 fn arr_to_color(c: [f64; 4]) -> Color {
+    let chan = |v: f64, fallback: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { fallback };
     Color::new(
-        c[0].clamp(0.0, 1.0),
-        c[1].clamp(0.0, 1.0),
-        c[2].clamp(0.0, 1.0),
-        c[3].clamp(0.0, 1.0),
+        chan(c[0], 0.0),
+        chan(c[1], 0.0),
+        chan(c[2], 0.0),
+        chan(c[3], 1.0),
     )
 }
 
@@ -554,18 +558,22 @@ fn parse_page_elements(html: &str, page_origin: Vector2) -> anyhow::Result<Vec<P
                 "text" => {
                     let x = extract_attr(tag_header, "data-x")
                         .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
                         .unwrap_or(page_origin[0] + 60.0);
                     let y = extract_attr(tag_header, "data-y")
                         .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
                         .unwrap_or(page_origin[1] + 60.0);
                     let font_size = extract_attr(tag_header, "data-font-size")
                         .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
                         .unwrap_or(20.0);
                     let color = extract_attr(tag_header, "data-color")
                         .and_then(|s| parse_hex_color(&s))
                         .unwrap_or([0.1, 0.1, 0.1, 1.0]);
-                    let max_width =
-                        extract_attr(tag_header, "data-max-width").and_then(|s| s.parse::<f64>().ok());
+                    let max_width = extract_attr(tag_header, "data-max-width")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| v.is_finite());
                     let markdown = extract_attr(tag_header, "data-markdown")
                         .map(|s| s != "false")
                         .unwrap_or(true);
@@ -583,15 +591,19 @@ fn parse_page_elements(html: &str, page_origin: Vector2) -> anyhow::Result<Vec<P
                 "html-artifact" => {
                     let x = extract_attr(tag_header, "data-x")
                         .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
                         .unwrap_or(page_origin[0] + 60.0);
                     let y = extract_attr(tag_header, "data-y")
                         .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
                         .unwrap_or(page_origin[1] + 60.0);
                     let width = extract_attr(tag_header, "data-w")
                         .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
                         .unwrap_or(400.0);
                     let height = extract_attr(tag_header, "data-h")
                         .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
                         .unwrap_or(300.0);
                     let animated = extract_attr(tag_header, "data-animated")
                         .map(|s| s == "true")
@@ -744,9 +756,16 @@ pub fn prepare_page_html_sync(
                 {
                     kept_ids.insert(id);
                     if let Some(stroke) = engine.store.get_stroke_ref(key) {
-                        let source_changed = stroke
-                            .html_source()
-                            .is_some_and(|old| old != &source);
+                        let source_changed = stroke.html_source().is_some_and(|old| {
+                            old.html != source.html
+                                || old.css != source.css
+                                || old.js != source.js
+                                || old.animated != source.animated
+                                || old.fps != source.fps
+                                || old.duration_ms != source.duration_ms
+                                || (old.width - source.width).abs() > 0.02
+                                || (old.height - source.height).abs() > 0.02
+                        });
                         if source_changed {
                             artifact_renders.push((Some(id), x, y, source));
                         } else {
@@ -825,6 +844,7 @@ pub fn commit_page_html_sync(
             .collect();
         if !del_keys.is_empty() {
             engine.store.set_trashed_keys(&del_keys, true);
+            affected.extend(del_keys.into_iter().map(stroke_key_to_u64));
         }
     }
 
@@ -931,9 +951,10 @@ pub fn commit_page_html_sync(
     for (old_id, stroke) in rendered_artifacts {
         if let Some(old_id) = old_id {
             let old_key = u64_to_stroke_key(old_id);
-            if engine.store.trashed(old_key) == Some(false) {
-                engine.store.set_trashed(old_key, true);
+            if engine.store.trashed(old_key) != Some(false) {
+                continue;
             }
+            engine.store.set_trashed_keys(&[old_key], true);
         }
         let key = engine
             .store

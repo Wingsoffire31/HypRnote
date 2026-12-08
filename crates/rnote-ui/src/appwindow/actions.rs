@@ -619,6 +619,13 @@ impl RnAppWindow {
             #[weak(rename_to=appwindow)]
             self,
             move |_, _| {
+                if let Some(focus) = gtk4::prelude::GtkWindowExt::focus(&appwindow)
+                    && (focus.downcast_ref::<gtk4::Editable>().is_some()
+                        || focus.downcast_ref::<gtk4::TextView>().is_some())
+                {
+                    let _ = focus.activate_action("text.undo", None);
+                    return;
+                }
                 let Some(canvas) = appwindow.active_tab_canvas() else {
                     return;
                 };
@@ -632,6 +639,13 @@ impl RnAppWindow {
             #[weak(rename_to=appwindow)]
             self,
             move |_, _| {
+                if let Some(focus) = gtk4::prelude::GtkWindowExt::focus(&appwindow)
+                    && (focus.downcast_ref::<gtk4::Editable>().is_some()
+                        || focus.downcast_ref::<gtk4::TextView>().is_some())
+                {
+                    let _ = focus.activate_action("text.redo", None);
+                    return;
+                }
                 let Some(canvas) = appwindow.active_tab_canvas() else {
                     return;
                 };
@@ -1069,6 +1083,16 @@ impl RnAppWindow {
 
         // Clipboard copy
         action_clipboard_copy.connect_activate(clone!(#[weak(rename_to=appwindow)] self, move |_, _| {
+            if let Some(focus) = gtk4::prelude::GtkWindowExt::focus(&appwindow)
+                && (focus.downcast_ref::<gtk4::Editable>().is_some()
+                    || focus.downcast_ref::<gtk4::TextView>().is_some()
+                    || focus
+                        .downcast_ref::<gtk4::Label>()
+                        .is_some_and(|l| l.is_selectable()))
+            {
+                let _ = focus.activate_action("clipboard.copy", None);
+                return;
+            }
             glib::spawn_future_local(clone!(#[weak] appwindow, async move {
                 let Some(canvas) = appwindow.active_tab_canvas()
                 else {
@@ -1101,6 +1125,13 @@ impl RnAppWindow {
 
         // Clipboard cut
         action_clipboard_cut.connect_activate(clone!(#[weak(rename_to=appwindow)] self, move |_, _| {
+            if let Some(focus) = gtk4::prelude::GtkWindowExt::focus(&appwindow)
+                && (focus.downcast_ref::<gtk4::Editable>().is_some()
+                    || focus.downcast_ref::<gtk4::TextView>().is_some())
+            {
+                let _ = focus.activate_action("clipboard.cut", None);
+                return;
+            }
             glib::spawn_future_local(clone!(#[weak] appwindow, async move {
                 let Some(canvas) = appwindow.active_tab_canvas()
                 else {
@@ -1226,34 +1257,6 @@ impl RnAppWindow {
                             return;
                         };
 
-                        let json_bytes = match serde_json::to_vec(&selection_content) {
-                            Ok(b) => b,
-                            Err(e) => {
-                                error!("Serializing sticker content failed, Err: {e:?}");
-                                appwindow
-                                    .overlays()
-                                    .dispatch_toast_error(&gettext("Save as sticker failed"));
-                                return;
-                            }
-                        };
-
-                        let png_bytes = selection_content
-                            .gen_svg(false, false, false, 4.0)
-                            .ok()
-                            .flatten()
-                            .and_then(|svg| {
-                                let max_dim = svg.bounds.extents()[0].max(svg.bounds.extents()[1]);
-                                let scale = if max_dim > 0.0 {
-                                    (128.0 / max_dim).clamp(0.05, 4.0)
-                                } else {
-                                    1.0
-                                };
-                                svg.gen_image(scale).ok()
-                            })
-                            .and_then(|img| {
-                                img.into_encoded_bytes(image::ImageFormat::Png, None).ok()
-                            });
-
                         let stickers_dir = match crate::env::stickers_dir() {
                             Ok(d) => d,
                             Err(e) => {
@@ -1265,26 +1268,56 @@ impl RnAppWindow {
                             }
                         };
 
-                        // Save the sticker content and its thumbnail side by side atomically.
-                        let sticker_id = format!("sticker_{}", uuid::Uuid::new_v4());
-                        let sticker_path = stickers_dir.join(format!("{sticker_id}.json"));
-                        if let Err(e) =
-                            rnote_engine::utils::atomic_save_to_file(&sticker_path, &json_bytes)
-                        {
-                            error!("Failed to write sticker file, Err: {e:?}");
+                        let save_res = blocking::unblock(move || -> anyhow::Result<()> {
+                            use p2d::bounding_volume::BoundingVolume;
+
+                            let json_bytes = serde_json::to_vec(&selection_content)?;
+                            let png_bytes = selection_content.bounds().and_then(|bounds| {
+                                let bounds_loosened = bounds.loosened(4.0);
+                                let ext = bounds_loosened.extents();
+                                let max_dim = ext[0].max(ext[1]);
+                                let scale = if max_dim > 0.0 {
+                                    (128.0 / max_dim).clamp(0.05, 4.0)
+                                } else {
+                                    1.0
+                                };
+                                rnote_engine::Image::gen_with_cairo(
+                                    |cairo_cx| {
+                                        selection_content.draw_to_cairo(
+                                            cairo_cx, false, false, false, 4.0, scale,
+                                        )
+                                    },
+                                    bounds_loosened,
+                                    scale,
+                                )
+                                .ok()
+                                .and_then(|img| {
+                                    img.into_encoded_bytes(image::ImageFormat::Png, None).ok()
+                                })
+                            });
+
+                            let sticker_id = format!("sticker_{}", uuid::Uuid::new_v4());
+                            let sticker_path = stickers_dir.join(format!("{sticker_id}.json"));
+                            rnote_engine::utils::atomic_save_to_file(&sticker_path, &json_bytes)?;
+                            if let Some(png_bytes) = png_bytes {
+                                let thumbnail_path = stickers_dir.join(format!("{sticker_id}.png"));
+                                if let Err(e) = rnote_engine::utils::atomic_save_to_file(
+                                    &thumbnail_path,
+                                    &png_bytes,
+                                ) {
+                                    error!("Failed to write sticker thumbnail, Err: {e:?}");
+                                }
+                            }
+                            Ok(())
+                        })
+                        .await;
+
+                        if let Err(e) = save_res {
+                            error!("Save as sticker failed, Err: {e:?}");
                             appwindow
                                 .overlays()
                                 .dispatch_toast_error(&gettext("Save as sticker failed"));
                             return;
-                        }
-                        if let Some(png_bytes) = png_bytes {
-                            let thumbnail_path = stickers_dir.join(format!("{sticker_id}.png"));
-                            if let Err(e) = rnote_engine::utils::atomic_save_to_file(
-                                &thumbnail_path,
-                                &png_bytes,
-                            ) {
-                                error!("Failed to write sticker thumbnail, Err: {e:?}");
-                            }
                         }
 
                         appwindow

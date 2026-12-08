@@ -72,7 +72,7 @@ trap cleanup EXIT
 if [[ -f "meson.build" && -f "Cargo.toml" && -d "crates/rnote-ui" ]]; then
     SRC_DIR="$WORK_DIR/src"
     mkdir -p "$SRC_DIR"
-    tar --exclude='./target' --exclude='./_mesonbuild' -cf - . | tar -C "$SRC_DIR" -xf -
+    tar --exclude='./target' --exclude='./_mesonbuild' --exclude='./_build' --exclude='./_pkgroot' --exclude='./.git' --exclude='./*.rpm' -cf - . | tar -C "$SRC_DIR" -xf -
 else
     echo "==> Cloning $REPO_URL ($REPO_BRANCH)..."
     SRC_DIR="$WORK_DIR/src"
@@ -94,6 +94,7 @@ DESTDIR="$PKG_ROOT" meson install -C "$BUILD_DIR"
 echo "==> Packaging RPM..."
 mkdir -p "$RPMBUILD_DIR"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 cat <<EOF > "$RPMBUILD_DIR/SPECS/hyprnote.spec"
+%global debug_package %{nil}
 Name:           hyprnote
 Version:        ${VERSION}
 Release:        1%{?dist}
@@ -122,7 +123,7 @@ Draw & Hold shape snapping, sticker library, image cropping,
 one-click PDF export, and an MCP server/IPC interface.
 
 %install
-cp -a ${PKG_ROOT}/* %{buildroot}/
+cp -a "${PKG_ROOT}"/* %{buildroot}/
 
 %post
 /usr/bin/glib-compile-schemas %{_datadir}/glib-2.0/schemas &>/dev/null || :
@@ -158,13 +159,17 @@ EOF
 
 rpmbuild --define "_topdir $RPMBUILD_DIR" -bb "$RPMBUILD_DIR/SPECS/hyprnote.spec"
 
-RPM_FILE="$(find "$RPMBUILD_DIR/RPMS" -name '*.rpm' -type f | head -n1)"
+RPM_FILE="$(find "$RPMBUILD_DIR/RPMS" -name 'hyprnote-*.rpm' ! -name '*-debug*' -type f | head -n1)"
 RPM_BASENAME="$(basename "$RPM_FILE")"
 cp -f "$RPM_FILE" "$OUT_DIR/$RPM_BASENAME"
 echo "==> Created RPM: $OUT_DIR/$RPM_BASENAME"
 
 if [[ "$RPM_ONLY" == false ]]; then
     echo "==> Installing $RPM_BASENAME via dnf..."
-    sudo dnf install -y "$OUT_DIR/$RPM_BASENAME"
+    if rpm -q hyprnote >/dev/null 2>&1; then
+        sudo dnf reinstall -y "$OUT_DIR/$RPM_BASENAME" || sudo dnf install -y "$OUT_DIR/$RPM_BASENAME"
+    else
+        sudo dnf install -y "$OUT_DIR/$RPM_BASENAME"
+    fi
     echo "==> Done! Launch with 'rnote' (or from your app launcher)."
 fi

@@ -1041,3 +1041,77 @@ fn play_sound(
         audioplayer.play_typewriter_key_sound(keyboard_key);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+    use crate::pens::PenStyle;
+    use rnote_compose::penevent::{KeyboardKey, ModifierKey};
+    use rnote_compose::penpath::Element;
+    use std::collections::HashSet;
+
+    #[test]
+    fn text_commit_over_selection_allows_immediate_backspace() {
+        let mut engine = Engine::default();
+        let stroke = TextStroke::new(
+            "hello".to_string(),
+            Vector2::new(50.0, 50.0),
+            TextStyle::default(),
+        );
+        let key = engine.store.insert_stroke(Stroke::TextStroke(stroke), None);
+        engine.store.update_geometry_for_stroke(key);
+        let _ = engine.change_pen_style(PenStyle::Typewriter);
+
+        let now = Instant::now();
+        // Click inside the text stroke to start modifying it.
+        let _ = engine.handle_pen_event(
+            PenEvent::Down {
+                element: Element::new(Vector2::new(60.0, 60.0), 0.5),
+                modifier_keys: HashSet::new(),
+            },
+            None,
+            now,
+        );
+        let _ = engine.handle_pen_event(
+            PenEvent::Up {
+                element: Element::new(Vector2::new(60.0, 60.0), 0.5),
+                modifier_keys: HashSet::new(),
+            },
+            None,
+            now,
+        );
+        // Ctrl+A to select all text.
+        let mut ctrl = HashSet::new();
+        ctrl.insert(ModifierKey::KeyboardCtrl);
+        let _ = engine.handle_pen_event(
+            PenEvent::KeyPressed {
+                keyboard_key: KeyboardKey::Unicode('a'),
+                modifier_keys: ctrl,
+            },
+            None,
+            now,
+        );
+        // Replace selection via IM/dead-key text commit.
+        let _ = engine.handle_pen_event(
+            PenEvent::Text {
+                text: "foo".to_string(),
+            },
+            None,
+            now,
+        );
+        // Immediate BackSpace must delete 'o' on the very first press.
+        let _ = engine.handle_pen_event(
+            PenEvent::KeyPressed {
+                keyboard_key: KeyboardKey::BackSpace,
+                modifier_keys: HashSet::new(),
+            },
+            None,
+            now,
+        );
+        let Stroke::TextStroke(ts) = engine.store.get_stroke_ref(key).unwrap() else {
+            panic!("expected TextStroke");
+        };
+        assert_eq!(ts.text, "fo");
+    }
+}

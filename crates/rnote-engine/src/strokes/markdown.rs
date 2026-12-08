@@ -456,7 +456,11 @@ fn parse_table_cells(line: &str) -> Vec<&str> {
         let rest = &trimmed[i..];
         let ch = rest.chars().next().unwrap();
         if ch == '`' && !in_math {
-            in_code = !in_code;
+            if in_code {
+                in_code = false;
+            } else if rest[1..].contains('`') {
+                in_code = true;
+            }
         } else if !in_code && ch == '\\' && rest.len() > 1 {
             let mut chars = rest.chars();
             chars.next();
@@ -1137,7 +1141,11 @@ fn layout_table<T: Text>(
     max_w_limit: f64,
     style: &TextStyle,
 ) -> TableLayout {
-    let fs = style.font_size;
+    let fs = if style.font_size.is_finite() && style.font_size > 0.0 {
+        style.font_size
+    } else {
+        1.0
+    };
     let num_cols = headers
         .len()
         .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
@@ -1212,7 +1220,11 @@ pub fn measure_markdown<T: Text>(piet_text: &mut T, text: &str, style: &TextStyl
     let blocks = parse_blocks(text);
     let max_w_limit = style.max_width().unwrap_or(f64::INFINITY);
     let aligned_to_box = !matches!(style.alignment, TextAlignment::Start | TextAlignment::Fill);
-    let fs = style.font_size;
+    let fs = if style.font_size.is_finite() && style.font_size > 0.0 {
+        style.font_size
+    } else {
+        1.0
+    };
     let block_gap = fs * 0.45;
     let mut total_w = 0.0_f64;
     let mut total_h = 0.0_f64;
@@ -1340,7 +1352,11 @@ pub fn draw_markdown(
     } else {
         measured.x
     };
-    let fs = style.font_size;
+    let fs = if style.font_size.is_finite() && style.font_size > 0.0 {
+        style.font_size
+    } else {
+        1.0
+    };
     let block_gap = fs * 0.45;
     let mut y = 0.0;
 
@@ -1864,5 +1880,14 @@ let x = 1;
             let mut piet_cx = piet_cairo::CairoRenderContext::new(&cx);
             let _ = draw_markdown(&mut piet_cx, v, &style);
         }
+    }
+
+    #[test]
+    fn unclosed_backtick_in_table_preserves_columns() {
+        let cells = parse_table_cells("| foo ` bar | baz |");
+        assert_eq!(cells, vec!["foo ` bar", "baz"]);
+
+        let blocks = parse_blocks("| A | B |\n|---|---|\n| foo ` bar | baz |");
+        assert!(matches!(blocks.first(), Some(Block::Table { .. })));
     }
 }

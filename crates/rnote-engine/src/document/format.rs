@@ -203,8 +203,10 @@ impl Format {
     }
 
     pub fn set_width(&mut self, width: f64) {
-        self.width = width.clamp(Self::WIDTH_MIN, Self::WIDTH_MAX);
-        self.orientation = self.determine_orientation();
+        if width.is_finite() {
+            self.width = width.clamp(Self::WIDTH_MIN, Self::WIDTH_MAX);
+            self.orientation = self.determine_orientation();
+        }
     }
 
     pub fn height(&self) -> f64 {
@@ -212,8 +214,10 @@ impl Format {
     }
 
     pub fn set_height(&mut self, height: f64) {
-        self.height = height.clamp(Self::HEIGHT_MIN, Self::HEIGHT_MAX);
-        self.orientation = self.determine_orientation();
+        if height.is_finite() {
+            self.height = height.clamp(Self::HEIGHT_MIN, Self::HEIGHT_MAX);
+            self.orientation = self.determine_orientation();
+        }
     }
 
     pub fn dpi(&self) -> f64 {
@@ -221,7 +225,9 @@ impl Format {
     }
 
     pub fn set_dpi(&mut self, dpi: f64) {
-        self.dpi = dpi.clamp(Self::DPI_MIN, Self::DPI_MAX);
+        if dpi.is_finite() {
+            self.dpi = dpi.clamp(Self::DPI_MIN, Self::DPI_MAX);
+        }
     }
 
     pub fn orientation(&self) -> Orientation {

@@ -569,7 +569,9 @@ impl Typewriter {
                 super::play_sound(Some(keyboard_key), engine_view.audioplayer);
 
                 match keyboard_key {
-                    KeyboardKey::Unicode(keychar) => {
+                    KeyboardKey::Unicode(keychar)
+                        if !modifier_keys.contains(&ModifierKey::KeyboardCtrl) =>
+                    {
                         text_style.ranged_text_attributes.clear();
                         text_style.set_max_width(Some(text_width));
                         let mut textstroke =
@@ -653,7 +655,7 @@ impl Typewriter {
                             // Handling keyboard input
                             match keyboard_key {
                                 KeyboardKey::Unicode(keychar) => {
-                                    if keychar == 'a'
+                                    if matches!(keychar, 'a' | 'A')
                                         && modifier_keys.contains(&ModifierKey::KeyboardCtrl)
                                     {
                                         cursor.set_cursor(textstroke.text.len());
@@ -667,18 +669,28 @@ impl Typewriter {
                                             mode: SelectionMode::Caret,
                                             finished: true,
                                         };
+                                        EventResult {
+                                            handled: true,
+                                            propagate: EventPropagation::Stop,
+                                            progress: PenProgress::InProgress,
+                                        }
+                                    } else if modifier_keys.contains(&ModifierKey::KeyboardCtrl) {
+                                        EventResult {
+                                            handled: false,
+                                            propagate: EventPropagation::Proceed,
+                                            progress: PenProgress::InProgress,
+                                        }
                                     } else {
                                         textstroke.insert_text_after_cursor(
                                             keychar.to_string().as_str(),
                                             cursor,
                                         );
                                         update_stroke(engine_view.store, keychar.is_whitespace());
-                                    }
-
-                                    EventResult {
-                                        handled: true,
-                                        propagate: EventPropagation::Stop,
-                                        progress: PenProgress::InProgress,
+                                        EventResult {
+                                            handled: true,
+                                            propagate: EventPropagation::Stop,
+                                            progress: PenProgress::InProgress,
+                                        }
                                     }
                                 }
                                 KeyboardKey::BackSpace => {
@@ -741,7 +753,7 @@ impl Typewriter {
                                         *modify_state = ModifyState::Selecting {
                                             selection_cursor: old_cursor,
                                             mode: SelectionMode::Caret,
-                                            finished: false,
+                                            finished: true,
                                         }
                                     } else {
                                         #[allow(clippy::collapsible_else_if)]
@@ -770,7 +782,7 @@ impl Typewriter {
                                         *modify_state = ModifyState::Selecting {
                                             selection_cursor: old_cursor,
                                             mode: SelectionMode::Caret,
-                                            finished: false,
+                                            finished: true,
                                         };
                                     } else {
                                         #[allow(clippy::collapsible_else_if)]
@@ -795,7 +807,7 @@ impl Typewriter {
                                         *modify_state = ModifyState::Selecting {
                                             selection_cursor: old_cursor,
                                             mode: SelectionMode::Caret,
-                                            finished: false,
+                                            finished: true,
                                         };
                                     } else {
                                         textstroke.move_cursor_line_up(cursor);
@@ -815,7 +827,7 @@ impl Typewriter {
                                         *modify_state = ModifyState::Selecting {
                                             selection_cursor: old_cursor,
                                             mode: SelectionMode::Caret,
-                                            finished: false,
+                                            finished: true,
                                         };
                                     } else {
                                         textstroke.move_cursor_line_down(cursor);
@@ -839,7 +851,7 @@ impl Typewriter {
                                         *modify_state = ModifyState::Selecting {
                                             selection_cursor: old_cursor,
                                             mode: SelectionMode::Caret,
-                                            finished: false,
+                                            finished: true,
                                         };
                                     } else {
                                         #[allow(clippy::collapsible_else_if)]
@@ -868,7 +880,7 @@ impl Typewriter {
                                         *modify_state = ModifyState::Selecting {
                                             selection_cursor: old_cursor,
                                             mode: SelectionMode::Caret,
-                                            finished: false,
+                                            finished: true,
                                         };
                                     } else {
                                         #[allow(clippy::collapsible_else_if)]
@@ -928,12 +940,23 @@ impl Typewriter {
                             // Handle keyboard keys
                             let event_result = match keyboard_key {
                                 KeyboardKey::Unicode(keychar) => {
-                                    if keychar == 'a'
+                                    if matches!(keychar, 'a' | 'A')
                                         && modifier_keys.contains(&ModifierKey::KeyboardCtrl)
                                     {
                                         textstroke
                                             .update_selection_entire_text(cursor, selection_cursor);
                                         *finished = true;
+                                        EventResult {
+                                            handled: true,
+                                            propagate: EventPropagation::Stop,
+                                            progress: PenProgress::InProgress,
+                                        }
+                                    } else if modifier_keys.contains(&ModifierKey::KeyboardCtrl) {
+                                        EventResult {
+                                            handled: false,
+                                            propagate: EventPropagation::Proceed,
+                                            progress: PenProgress::InProgress,
+                                        }
                                     } else {
                                         textstroke.replace_text_between_selection_cursors(
                                             cursor,
@@ -942,11 +965,11 @@ impl Typewriter {
                                         );
                                         update_stroke(engine_view.store);
                                         quit_selecting = true;
-                                    }
-                                    EventResult {
-                                        handled: true,
-                                        propagate: EventPropagation::Stop,
-                                        progress: PenProgress::InProgress,
+                                        EventResult {
+                                            handled: true,
+                                            propagate: EventPropagation::Stop,
+                                            progress: PenProgress::InProgress,
+                                        }
                                     }
                                 }
                                 KeyboardKey::NavLeft => {
@@ -1244,7 +1267,6 @@ impl Typewriter {
                     }
                     ModifyState::Selecting {
                         selection_cursor,
-                        finished,
                         ..
                     } => {
                         #[cfg(feature = "ui")]
@@ -1268,8 +1290,6 @@ impl Typewriter {
                                 .document
                                 .resize_autoexpand(engine_view.store, engine_view.camera);
 
-                            *finished = true;
-
                             // only record new history entry if the text contains ascii-whitespace,
                             // else only update history
                             if text.contains(char::is_whitespace) {
@@ -1281,6 +1301,7 @@ impl Typewriter {
                             }
                             widget_flags.store_modified = true;
                         }
+                        *modify_state = ModifyState::Idle;
 
                         EventResult {
                             handled: true,

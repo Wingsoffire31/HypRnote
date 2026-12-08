@@ -141,7 +141,8 @@ fn select_history_window(history: &[serde_json::Value]) -> Vec<serde_json::Value
     if history.len() <= MAX_HISTORY_MESSAGES {
         return history.to_vec();
     }
-    let mut start = history.len() - MAX_HISTORY_MESSAGES;
+    let orig_start = history.len() - MAX_HISTORY_MESSAGES;
+    let mut start = orig_start;
     while start < history.len()
         && history[start]
             .get("role")
@@ -149,6 +150,20 @@ fn select_history_window(history: &[serde_json::Value]) -> Vec<serde_json::Value
             == Some("tool")
     {
         start += 1;
+    }
+    // If a single assistant turn produced >= MAX_HISTORY_MESSAGES tool responses,
+    // step backward to include the owning assistant(tool_calls) message instead
+    // of collapsing the window to empty.
+    if start == history.len() {
+        start = orig_start;
+        while start > 0
+            && history[start]
+                .get("role")
+                .and_then(|role| role.as_str())
+                == Some("tool")
+        {
+            start -= 1;
+        }
     }
     history[start..].to_vec()
 }
@@ -539,6 +554,142 @@ fn trim_history_for_payload_limit(history: &mut [serde_json::Value]) -> bool {
     changed
 }
 
+fn post_openrouter_curl(
+    api_key: &str,
+    payload_bytes: &[u8],
+    timeout_secs: &str,
+    extra_headers: &[(&str, &str)],
+    cancel_flag: &AtomicBool,
+) -> Result<(Option<u16>, String), ChatRequestError> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(ChatRequestError::Cancelled);
+    }
+
+    let auth_cfg = write_curl_auth_config(api_key)
+        .map_err(|e| ChatRequestError::NonRetryable(e.to_string()))?;
+
+    let mut cmd = Command::new("curl");
+    cmd.arg("-sS")
+        .arg("-m")
+        .arg(timeout_secs)
+        .arg("-w")
+        .arg("\n%{http_code}")
+        .arg("-X")
+        .arg("POST")
+        .arg("-K")
+        .arg(&auth_cfg.0)
+        .arg("-H")
+        .arg("Content-Type: application/json");
+    for (k, v) in extra_headers {
+        cmd.arg("-H").arg(format!("{k}: {v}"));
+    }
+    let mut child = cmd
+        .arg("-d")
+        .arg("@-")
+        .arg("https://openrouter.ai/api/v1/chat/completions")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ChatRequestError::Retryable(format!("Failed to start curl: {e}")))?;
+
+    // Drain stdout and stderr concurrently on reader threads to prevent the 64 KiB
+    // OS pipe buffer from deadlocking curl while we poll `try_wait`.
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(payload_bytes)
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(h) = stdout_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
+        return Err(ChatRequestError::Retryable(format!(
+            "Failed to write request: {e}"
+        )));
+    }
+
+    let status = loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(ChatRequestError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(80)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(ChatRequestError::Retryable(format!("curl wait error: {e}")));
+            }
+        }
+    };
+
+    let stdout_buf = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_buf = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr_buf);
+        return Err(ChatRequestError::Retryable(format!(
+            "curl failed: {}",
+            err.trim()
+        )));
+    }
+    let raw = String::from_utf8(stdout_buf)
+        .map_err(|e| ChatRequestError::Retryable(format!("Invalid UTF-8 response: {e}")))?;
+    let (http_status, body) = split_http_status(&raw);
+    Ok((http_status, body.to_string()))
+}
+
+fn parse_openrouter_http_error(code: u16, body: &str) -> String {
+    let msg = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|val| {
+            val.get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string())
+        });
+    match msg {
+        Some(m) => format!("OpenRouter HTTP {code}: {m}"),
+        None => format!("OpenRouter HTTP {code}"),
+    }
+}
+
 fn send_chat_completion_http(
     api_key: &str,
     model: &str,
@@ -546,10 +697,6 @@ fn send_chat_completion_http(
     tools: &serde_json::Value,
     cancel_flag: &AtomicBool,
 ) -> Result<ChatCompletionResponse, ChatRequestError> {
-    if cancel_flag.load(Ordering::Relaxed) {
-        return Err(ChatRequestError::Cancelled);
-    }
-
     let payload = serde_json::json!({
         "model": model,
         "messages": messages,
@@ -565,99 +712,31 @@ fn send_chat_completion_http(
         });
     }
 
-    let auth_cfg = write_curl_auth_config(api_key)
-        .map_err(|e| ChatRequestError::NonRetryable(e.to_string()))?;
-
-    let mut child = Command::new("curl")
-        .arg("-sS")
-        .arg("-m")
-        .arg("90")
-        .arg("-w")
-        .arg("\n%{http_code}")
-        .arg("-X")
-        .arg("POST")
-        .arg("-K")
-        .arg(&auth_cfg.0)
-        .arg("-H")
-        .arg("Content-Type: application/json")
-        .arg("-H")
-        .arg("HTTP-Referer: https://github.com/flxzt/rnote")
-        .arg("-H")
-        .arg("X-Title: HyprNote")
-        .arg("-d")
-        .arg("@-")
-        .arg("https://openrouter.ai/api/v1/chat/completions")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| ChatRequestError::Retryable(format!("Failed to start curl: {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&payload_bytes)
-            .map_err(|e| ChatRequestError::Retryable(format!("Failed to write request: {e}")))?;
-    }
-
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-
-    let status = loop {
-        if cancel_flag.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ChatRequestError::Cancelled);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(Duration::from_millis(120)),
-            Err(e) => {
-                let _ = child.kill();
-                return Err(ChatRequestError::Retryable(format!("curl wait error: {e}")));
-            }
-        }
-    };
-
-    let mut stdout_buf = Vec::new();
-    if let Some(ref mut out) = stdout_pipe {
-        let _ = out.read_to_end(&mut stdout_buf);
-    }
-    let mut stderr_buf = Vec::new();
-    if let Some(ref mut err) = stderr_pipe {
-        let _ = err.read_to_end(&mut stderr_buf);
-    }
-
-    if !status.success() {
-        let err = String::from_utf8_lossy(&stderr_buf);
-        return Err(ChatRequestError::Retryable(format!(
-            "curl failed: {}",
-            err.trim()
-        )));
-    }
-    let raw = String::from_utf8(stdout_buf)
-        .map_err(|e| ChatRequestError::Retryable(format!("Invalid UTF-8 response: {e}")))?;
-    let (http_status, body) = split_http_status(&raw);
+    let (http_status, body) = post_openrouter_curl(
+        api_key,
+        &payload_bytes,
+        "90",
+        &[
+            ("HTTP-Referer", "https://github.com/flxzt/rnote"),
+            ("X-Title", "HyprNote"),
+        ],
+        cancel_flag,
+    )?;
     if let Some(code) = http_status
         && code >= 400
     {
-        let msg = serde_json::from_str::<serde_json::Value>(body)
-            .ok()
-            .and_then(|val| {
-                val.get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(|m| m.as_str())
-                    .map(|s| s.to_string())
+        if code == 413 {
+            return Err(ChatRequestError::PayloadTooLarge {
+                bytes: payload_bytes.len(),
             });
-        let full_msg = match msg {
-            Some(m) => format!("OpenRouter HTTP {code}: {m}"),
-            None => format!("OpenRouter HTTP {code}"),
-        };
-        if matches!(code, 401 | 403) {
+        }
+        let full_msg = parse_openrouter_http_error(code, &body);
+        if matches!(code, 400 | 401 | 402 | 403 | 404 | 422) {
             return Err(ChatRequestError::NonRetryable(full_msg));
         }
         return Err(ChatRequestError::Retryable(full_msg));
     }
-    parse_chat_completion_response(body)
+    parse_chat_completion_response(&body)
         .map_err(|e| ChatRequestError::Retryable(e.to_string()))
 }
 
@@ -679,7 +758,13 @@ fn is_vision_model(model: &str) -> bool {
 }
 
 /// Sends a rendered page to a vision-capable model and returns the transcript.
-fn send_ocr_http(api_key: &str, model: &str, page_b64: &str, language: &str) -> anyhow::Result<String> {
+fn send_ocr_http(
+    api_key: &str,
+    model: &str,
+    page_b64: &str,
+    language: &str,
+    cancel_flag: &AtomicBool,
+) -> anyhow::Result<String> {
     let payload = serde_json::json!({
         "model": model,
         "messages": [{
@@ -700,60 +785,45 @@ fn send_ocr_http(api_key: &str, model: &str, page_b64: &str, language: &str) -> 
         "max_tokens": 2048,
     });
     let payload_bytes = serde_json::to_vec(&payload)?;
-    let auth_cfg = write_curl_auth_config(api_key)?;
+    let (http_status, body) =
+        post_openrouter_curl(api_key, &payload_bytes, "120", &[], cancel_flag)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let mut child = Command::new("curl")
-        .arg("-sS")
-        .arg("-m")
-        .arg("120")
-        .arg("-w")
-        .arg("\n%{http_code}")
-        .arg("-X")
-        .arg("POST")
-        .arg("-K")
-        .arg(&auth_cfg.0)
-        .arg("-H")
-        .arg("Content-Type: application/json")
-        .arg("-d")
-        .arg("@-")
-        .arg("https://openrouter.ai/api/v1/chat/completions")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let write_res = if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&payload_bytes)
-    } else {
-        Ok(())
-    };
-    let out = child.wait_with_output()?;
-    write_res?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("curl failed: {}", err.trim());
-    }
-
-    let raw = String::from_utf8(out.stdout)?;
-    let (status, body) = split_http_status(&raw);
-    if let Some(code) = status
+    if let Some(code) = http_status
         && code >= 400
     {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(body)
-            && let Some(message) = value
-                .get("error")
-                .and_then(|error| error.get("message"))
-                .and_then(|message| message.as_str())
-        {
-            anyhow::bail!("OpenRouter HTTP {code}: {message}");
-        }
-        anyhow::bail!("OpenRouter HTTP {code}");
+        anyhow::bail!("{}", parse_openrouter_http_error(code, &body));
     }
 
-    let reply = parse_chat_completion_response(body)?;
+    let reply = parse_chat_completion_response(&body)?;
     reply
         .content
         .ok_or_else(|| anyhow::anyhow!("OCR returned no text"))
+}
+
+fn check_target_file_path(
+    canvas: &crate::canvas::RnCanvas,
+    args: &serde_json::Value,
+) -> anyhow::Result<()> {
+    let Some(req_path) = args
+        .get("file_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let matches_active = canvas
+        .output_file()
+        .and_then(|f| f.path())
+        .is_some_and(|active| crate::utils::paths_abs_eq(active, req_path).unwrap_or(false));
+    if matches_active {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "Built-in AI chat only operates on the active open tab; omit 'file_path' or target the active tab's file."
+        )
+    }
 }
 
 mod imp {
@@ -829,6 +899,13 @@ mod imp {
             obj.set_vexpand(true);
             obj.add_css_class("background");
             obj.build_ui();
+        }
+
+        fn dispose(&self) {
+            if let Some(flag) = self.cancel_flag.borrow_mut().take() {
+                flag.store(true, Ordering::Relaxed);
+            }
+            self.generation.set(self.generation.get().wrapping_add(1));
         }
     }
 
@@ -1217,7 +1294,6 @@ impl RnAiChatPanel {
     fn refresh_models(&self) {
         self.save_current_config();
         let api_key = self.imp().config.borrow().api_key.clone();
-        let current_model = self.imp().config.borrow().model.clone();
         self.imp().refresh_models_btn.set_sensitive(false);
         self.set_status(&gettext("Fetching OpenRouter models..."));
 
@@ -1228,11 +1304,12 @@ impl RnAiChatPanel {
                 return;
             };
             panel.imp().refresh_models_btn.set_sensitive(true);
+            let latest_model = panel.imp().config.borrow().model.clone();
             match res {
                 Ok(models) => {
                     let count = models.len();
                     let ids: Vec<String> = models.into_iter().map(|m| m.id).collect();
-                    panel.set_models_list(ids, &current_model);
+                    panel.set_models_list(ids, &latest_model);
                     panel.set_status(&format!("Loaded {count} OpenRouter models."));
                 }
                 Err(e) => {
@@ -1267,6 +1344,7 @@ impl RnAiChatPanel {
         let Some(appwindow) = imp.appwindow.upgrade() else {
             return;
         };
+        let target_canvas_weak = appwindow.active_tab_canvas().map(|c| c.downgrade());
         buf.set_text("");
 
         self.set_busy_ui(true);
@@ -1290,7 +1368,7 @@ impl RnAiChatPanel {
         let generation = imp.generation.get();
         let panel_weak = self.downgrade();
         glib::spawn_future_local(async move {
-            const BASE_SYS_PROMPT: &str = "You are HyprNote's built-in agentic AI assistant. Each notebook page is represented as inspectable, editable HTML containing embedded handwriting SVGs, Markdown/LaTeX text blocks, shapes, images, and HTML/CSS/JS artifacts.\n\nUse coding-agent tools to inspect and edit notebooks:\n- `rnote_list_pages` / `rnote_read_page` / `rnote_grep_pages`: inspect pages line-by-line (including handwriting SVGs, text, shapes, images, and artifact code).\n- `rnote_render_page`: render a single page (`page_index`, default `bitmap_scalefactor: 0.5`) as a PNG image so you can visually read handwriting, diagrams, and layout quickly.\n- `rnote_edit_page` / `rnote_write_page`: edit or rewrite a page's HTML and sync changes live to the open document (or directly into a closed `.rnote` file if `file_path` is provided).\n- `rnote_add_html_graphic` / `rnote_list_html_graphics` / `rnote_get_html_graphic` / `rnote_update_html_graphic`: create and edit rich (including animated CSS/JS) HTML artifacts.\n- `rnote_add_text` / `rnote_update_text` / `rnote_add_shape` / `rnote_edit_shape` / `rnote_move_strokes` / `rnote_delete_strokes` / `rnote_set_background`.\n\nAlways inspect the relevant page(s) with `rnote_list_pages` and `rnote_read_page` (and `rnote_render_page` when you need to visually see handwriting/drawings) before making edits so you avoid overlapping existing content.";
+            const BASE_SYS_PROMPT: &str = "You are HyprNote's built-in agentic AI assistant operating on the active notebook tab. Each notebook page is represented as inspectable, editable HTML containing embedded handwriting SVGs, Markdown/LaTeX text blocks, shapes, images, and HTML/CSS/JS artifacts.\n\nUse coding-agent tools to inspect and edit the active notebook:\n- `rnote_list_pages` / `rnote_read_page` / `rnote_grep_pages`: inspect pages line-by-line (including handwriting SVGs, text, shapes, images, and artifact code).\n- `rnote_render_page`: render a single page (`page_index`, default `bitmap_scalefactor: 0.5`) as a PNG image so you can visually read handwriting, diagrams, and layout quickly.\n- `rnote_ocr_page`: transcribe handwriting on a single page via OCR.\n- `rnote_edit_page` / `rnote_write_page`: edit or rewrite a page's HTML and sync changes live to the active open document.\n- `rnote_add_html_graphic` / `rnote_list_html_graphics` / `rnote_get_html_graphic` / `rnote_update_html_graphic`: create and edit rich (including animated CSS/JS) HTML artifacts.\n- `rnote_add_text` / `rnote_update_text` / `rnote_add_shape` / `rnote_edit_shape` / `rnote_move_strokes` / `rnote_delete_strokes` / `rnote_set_background`.\n\nOmit `file_path` when calling tools here (built-in AI chat always targets the active tab). Always inspect the relevant page(s) with `rnote_list_pages` and `rnote_read_page` (and `rnote_render_page` when you need to visually see handwriting/drawings) before making edits so you avoid overlapping existing content.";
             let tools = rnote_engine::mcp::openai_tools_schema();
             let first_round_sys_prompt = context_json.as_ref().map(|ctx| {
                 format!("{BASE_SYS_PROMPT}\n\nCurrent active note state (JSON):\n{ctx}")
@@ -1458,22 +1536,11 @@ impl RnAiChatPanel {
                             return;
                         }
 
-                        panel
-                            .imp()
-                            .history
-                            .borrow_mut()
-                            .push(reply.raw_message.clone());
-
                         if let Some(text) = &reply.content {
                             panel.append_bubble(&gettext("Assistant"), text, false);
                         }
 
-                        let Some(appwindow) = panel.imp().appwindow.upgrade() else {
-                            break;
-                        };
-                        let Some(canvas_weak) =
-                            appwindow.active_tab_canvas().map(|c| c.downgrade())
-                        else {
+                        let Some(canvas_weak) = target_canvas_weak.clone() else {
                             panel.append_bubble(
                                 &gettext("Tool"),
                                 &gettext("No active note canvas available."),
@@ -1481,21 +1548,45 @@ impl RnAiChatPanel {
                             );
                             break;
                         };
+                        if canvas_weak.upgrade().is_none() {
+                            panel.append_bubble(
+                                &gettext("Tool"),
+                                &gettext("Target note tab was closed."),
+                                true,
+                            );
+                            break;
+                        }
 
+                        let mut tool_results: Vec<serde_json::Value> =
+                            Vec::with_capacity(reply.tool_calls.len());
                         let mut rendered_page_images: Vec<(usize, f64, String)> = Vec::new();
                         for tc in reply.tool_calls {
+                            let Some(panel) = panel_weak.upgrade() else {
+                                return;
+                            };
+                            if panel.imp().generation.get() != generation {
+                                return;
+                            }
                             let raw_args = tc.function.arguments.trim();
-                            let parsed_args: Result<serde_json::Value, _> = if raw_args.is_empty() {
+                            let parsed_args: anyhow::Result<serde_json::Value> = if raw_args.is_empty() {
                                 Ok(serde_json::json!({}))
                             } else {
-                                serde_json::from_str(raw_args)
-                            };
+                                serde_json::from_str(raw_args).map_err(|parse_err| {
+                                    anyhow::anyhow!(
+                                        "Invalid JSON arguments for '{}': {parse_err}",
+                                        tc.function.name
+                                    )
+                                })
+                            }
+                            .and_then(|args| {
+                                if let Some(canvas) = canvas_weak.upgrade() {
+                                    check_target_file_path(&canvas, &args)?;
+                                }
+                                Ok(args)
+                            });
 
                             let exec_res = match parsed_args {
-                                Err(parse_err) => Err(anyhow::anyhow!(
-                                    "Invalid JSON arguments for '{}': {parse_err}",
-                                    tc.function.name
-                                )),
+                                Err(err) => Err(err),
                                 Ok(args) if tc.function.name == "rnote_add_html_graphic" => {
                                     let html = args
                                         .get("html")
@@ -1857,35 +1948,43 @@ impl RnAiChatPanel {
                                     if let Some(page_index) =
                                         args.get("page_index").and_then(|v| v.as_u64())
                                     {
-                                    let page_idx = page_index as usize;
-                                    let scale = args
-                                        .get("bitmap_scalefactor")
-                                        .and_then(|v| v.as_f64())
-                                        .unwrap_or(1.0)
-                                        .clamp(0.5, 2.0);
-                                    let language = args
-                                        .get("language")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("de")
-                                        .to_string();
+                                        let page_idx = page_index as usize;
+                                        let scale = args
+                                            .get("bitmap_scalefactor")
+                                            .and_then(|v| v.as_f64())
+                                            .filter(|s| s.is_finite())
+                                            .unwrap_or(1.0)
+                                            .clamp(0.5, 2.0);
+                                        let language = args
+                                            .get("language")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("de")
+                                            .to_string();
 
-                                    let png_res = match canvas_weak.upgrade() {
-                                        Some(canvas) => match canvas.try_engine_ref() {
-                                            Ok(engine) => {
-                                                Ok(engine.export_doc_page_png(page_idx, scale))
-                                            }
-                                            Err(_) => Err(anyhow::anyhow!("Canvas engine is currently busy")),
-                                        },
-                                        None => Err(anyhow::anyhow!("Target canvas tab was closed")),
-                                    };
-                                    match png_res {
-                                        Ok(rx) => match rx.await {
-                                            Ok(Ok(bytes)) => {
-                                                use base64::Engine as _;
-                                                match compact_page_image_with_max(bytes, 1600, true) {
-                                                    Some(compact) => {
-                                                        let b64 = base64::engine::general_purpose::STANDARD
-                                                            .encode(compact);
+                                        let png_res = match canvas_weak.upgrade() {
+                                            Some(canvas) => match canvas.try_engine_ref() {
+                                                Ok(engine) => {
+                                                    Ok(engine.export_doc_page_png(page_idx, scale))
+                                                }
+                                                Err(_) => Err(anyhow::anyhow!(
+                                                    "Canvas engine is currently busy"
+                                                )),
+                                            },
+                                            None => Err(anyhow::anyhow!(
+                                                "Target canvas tab was closed"
+                                            )),
+                                        };
+                                        match png_res {
+                                            Ok(rx) => {
+                                                let png_out = rx.await;
+                                                let Some(panel) = panel_weak.upgrade() else {
+                                                    return;
+                                                };
+                                                if panel.imp().generation.get() != generation {
+                                                    return;
+                                                }
+                                                match png_out {
+                                                    Ok(Ok(bytes)) => {
                                                         let api_key = cfg.api_key.clone();
                                                         // Fall back to a known vision model so
                                                         // OCR still works with a text-only chat model.
@@ -1894,42 +1993,57 @@ impl RnAiChatPanel {
                                                         } else {
                                                             DEFAULT_MODELS[0].to_string()
                                                         };
-                                                        match blocking::unblock(move || {
-                                                            send_ocr_http(&api_key, &model, &b64, &language)
+                                                        let cancel_clone = cancel_flag.clone();
+                                                        let ocr_res = blocking::unblock(move || {
+                                                            use base64::Engine as _;
+                                                            let compact = compact_page_image_with_max(
+                                                                bytes, 1600, true,
+                                                            )
+                                                            .ok_or_else(|| {
+                                                                anyhow::anyhow!(
+                                                                    "Failed to prepare page image for OCR"
+                                                                )
+                                                            })?;
+                                                            let b64 = base64::engine::general_purpose::STANDARD
+                                                                .encode(compact);
+                                                            send_ocr_http(
+                                                                &api_key,
+                                                                &model,
+                                                                &b64,
+                                                                &language,
+                                                                &cancel_clone,
+                                                            )
                                                         })
-                                                        .await
+                                                        .await;
+                                                        let Some(panel) = panel_weak.upgrade() else {
+                                                            return;
+                                                        };
+                                                        if panel.imp().generation.get() != generation
                                                         {
-                                                            Ok(text) => {
-                                                                if panel_weak
-                                                                    .upgrade()
-                                                                    .is_none_or(|panel| {
-                                                                        panel.imp().generation.get()
-                                                                            != generation
-                                                                    })
-                                                                {
-                                                                    return;
-                                                                }
-                                                                Ok((
+                                                            return;
+                                                        }
+                                                        ocr_res.map(|text| {
+                                                            (
                                                                 serde_json::json!({
                                                                     "page_index": page_idx,
                                                                     "text": text
                                                                 }),
                                                                 rnote_engine::WidgetFlags::default(),
-                                                            ))
-                                                            }
-                                                            Err(e) => Err(e),
-                                                        }
+                                                            )
+                                                        })
                                                     }
-                                                    None => Err(anyhow::anyhow!("Failed to prepare page image for OCR")),
+                                                    Ok(Err(e)) => Err(e),
+                                                    Err(e) => Err(anyhow::anyhow!(
+                                                        "OCR render channel failed: {e}"
+                                                    )),
                                                 }
                                             }
-                                            Ok(Err(e)) => Err(e),
-                                            Err(e) => Err(anyhow::anyhow!("OCR render channel failed: {e}")),
-                                        },
-                                        Err(e) => Err(e),
-                                    }
+                                            Err(e) => Err(e),
+                                        }
                                     } else {
-                                        Err(anyhow::anyhow!("Missing 'page_index' for rnote_ocr_page"))
+                                        Err(anyhow::anyhow!(
+                                            "Missing 'page_index' for rnote_ocr_page"
+                                        ))
                                     }
                                 }
                                 Ok(args) if tc.function.name == "rnote_render_page" => {
@@ -1941,6 +2055,7 @@ impl RnAiChatPanel {
                                             .get("bitmap_scalefactor")
                                             .or_else(|| args.get("scale"))
                                             .and_then(|v| v.as_f64())
+                                            .filter(|s| s.is_finite())
                                             .unwrap_or(0.5)
                                             .clamp(0.1, 3.0);
                                         let rx_res = match canvas_weak.upgrade() {
@@ -1967,24 +2082,43 @@ impl RnAiChatPanel {
                                                 }
                                                 match png_res {
                                                     Ok(Ok(bytes)) => {
-                                                        use base64::Engine as _;
-                                                        let compact = compact_page_image(bytes)
-                                                            .unwrap_or_default();
-                                                        let b64 = base64::engine::general_purpose::STANDARD
-                                                            .encode(compact);
-                                                        rendered_page_images.push((
-                                                            page_idx,
-                                                            scale,
-                                                            b64,
-                                                        ));
-                                                        Ok((
-                                                            serde_json::json!({
-                                                                "page_index": page_idx,
-                                                                "bitmap_scalefactor": scale,
-                                                                "status": "rendered_image_attached"
-                                                            }),
-                                                            rnote_engine::WidgetFlags::default(),
-                                                        ))
+                                                        let b64_res = blocking::unblock(move || {
+                                                            use base64::Engine as _;
+                                                            let compact = compact_page_image(bytes)
+                                                                .ok_or_else(|| {
+                                                                    anyhow::anyhow!(
+                                                                        "Failed to prepare rendered page image"
+                                                                    )
+                                                                })?;
+                                                            Ok::<_, anyhow::Error>(
+                                                                base64::engine::general_purpose::STANDARD
+                                                                    .encode(compact),
+                                                            )
+                                                        })
+                                                        .await;
+                                                        let Some(panel) = panel_weak.upgrade() else {
+                                                            return;
+                                                        };
+                                                        if panel.imp().generation.get() != generation
+                                                        {
+                                                            return;
+                                                        }
+                                                        match b64_res {
+                                                            Ok(b64) => {
+                                                                rendered_page_images.push((
+                                                                    page_idx, scale, b64,
+                                                                ));
+                                                                Ok((
+                                                                    serde_json::json!({
+                                                                        "page_index": page_idx,
+                                                                        "bitmap_scalefactor": scale,
+                                                                        "status": "rendered_image_attached"
+                                                                    }),
+                                                                    rnote_engine::WidgetFlags::default(),
+                                                                ))
+                                                            }
+                                                            Err(e) => Err(e),
+                                                        }
                                                     }
                                                     Ok(Err(e)) => Err(e),
                                                     Err(e) => Err(anyhow::anyhow!(
@@ -2062,11 +2196,17 @@ impl RnAiChatPanel {
                                 }
                             };
 
-                            panel.imp().history.borrow_mut().push(serde_json::json!({
+                            tool_results.push(serde_json::json!({
                                 "role": "tool",
                                 "tool_call_id": tc.id,
                                 "content": tool_content,
                             }));
+                        }
+
+                        {
+                            let mut hist = panel.imp().history.borrow_mut();
+                            hist.push(reply.raw_message);
+                            hist.extend(tool_results);
                         }
 
                         if !rendered_page_images.is_empty() {
@@ -2312,5 +2452,29 @@ mod tests {
         assert!(super::is_vision_model("nvidia/nemotron-3.5-super-vl:free"));
         assert!(super::is_vision_model("google/gemini-2.5-flash"));
         assert!(!super::is_vision_model("deepseek/deepseek-chat"));
+    }
+
+    #[test]
+    fn history_window_handles_more_than_twelve_tool_calls() {
+        let mut history = vec![
+            serde_json::json!({"role": "user", "content": "inspect"}),
+            serde_json::json!({
+                "role": "assistant",
+                "tool_calls": [{"id": "c", "function": {"name": "rnote_read_page", "arguments": "{}"}}]
+            }),
+        ];
+        for i in 0..15 {
+            history.push(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": format!("c{i}"),
+                "content": "ok"
+            }));
+        }
+        let window = super::select_history_window(&history);
+        assert!(!window.is_empty());
+        assert_eq!(
+            window[0].get("role").and_then(|r| r.as_str()),
+            Some("assistant")
+        );
     }
 }

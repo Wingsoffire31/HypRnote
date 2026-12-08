@@ -78,3 +78,20 @@ root (running outside the repo clones `origin/main` instead of local changes):
 ```bash
 CARGO_BUILD_JOBS=3 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8 CARGO_PROFILE_RELEASE_DEBUG=0 ./build-aux/fedora-rpm.sh
 ```
+
+## Incremental Container RPM Build (No Full Recompile)
+
+When `_mesonbuild` (`--prefix=/usr -Dprofile=default -Dcli=true`) already exists from a container build, compile incrementally inside `hyprnote-dev:f45` with thin LTO + no debuginfo (to avoid `rustc` OOM `SIGKILL` on 16 GB RAM) and package on the host with `rpmbuild`:
+
+```bash
+podman run --rm --security-opt label=disable \
+  -e CARGO_BUILD_JOBS=2 -e CARGO_PROFILE_RELEASE_LTO=thin -e CARGO_PROFILE_RELEASE_DEBUG=0 \
+  -v /home/henry/Documents/Rnote/HyprNote:/work \
+  -v /home/henry/.cache/hyprnote-cargo:/root/.cargo \
+  -w /work hyprnote-dev:f45 bash -lc \
+  'rm -rf /work/_pkgroot && meson compile -C _mesonbuild && DESTDIR=/work/_pkgroot meson install -C _mesonbuild --no-rebuild'
+```
+
+Then run `rpmbuild -bb` against `_pkgroot` (using the spec in `build-aux/fedora-rpm.sh`) and remove `/work/_pkgroot`.
+
+> **Important:** If a `_build` devel install exists in `/usr/local/bin/rnote` and `/usr/local/share/applications/com.github.flxzt.rnote.Devel.desktop`, it shadows `/usr/bin/rnote` from the RPM and must be removed when switching back to the RPM build.

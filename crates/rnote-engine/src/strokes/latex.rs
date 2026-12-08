@@ -235,7 +235,7 @@ impl<'a> Parser<'a> {
             }
             inner
         } else {
-            self.parse_atom()
+            self.with_depth(|p| p.parse_atom())
         }
     }
 
@@ -1406,13 +1406,14 @@ fn draw_node(
             descent: fs * 0.2,
         };
     }
+    let measure_ctx = ctx;
     ctx.depth += 1;
     let axis = fs * 0.28;
     let stroke_w = (fs * 0.06).max(1.0);
     let piet_color = piet::Color::from(ctx.color);
 
     match node {
-        MathNode::Empty | MathNode::Space(_) => measure_node(cx.text(), node, ctx),
+        MathNode::Empty | MathNode::Space(_) => measure_node(cx.text(), node, measure_ctx),
         MathNode::Ident(s) => {
             let (italic, bold, mono) = style_flags(true, ctx.style_override);
             draw_text_at(
@@ -1427,7 +1428,7 @@ fn draw_node(
                 ctx.color,
                 ctx.font_family,
             );
-            measure_node(cx.text(), node, ctx)
+            measure_node(cx.text(), node, measure_ctx)
         }
         MathNode::Number(s) | MathNode::Text(s) => {
             let (italic, bold, mono) = style_flags(false, ctx.style_override);
@@ -1443,7 +1444,7 @@ fn draw_node(
                 ctx.color,
                 ctx.font_family,
             );
-            measure_node(cx.text(), node, ctx)
+            measure_node(cx.text(), node, measure_ctx)
         }
         MathNode::Operator(s) => {
             let pad = fs * 0.18;
@@ -1459,7 +1460,7 @@ fn draw_node(
                 ctx.color,
                 ctx.font_family,
             );
-            measure_node(cx.text(), node, ctx)
+            measure_node(cx.text(), node, measure_ctx)
         }
         MathNode::Row(nodes) => {
             let mut cur_x = x;
@@ -1828,7 +1829,7 @@ fn draw_node(
         }
         MathNode::Matrix { delim, rows } => {
             if rows.is_empty() {
-                return measure_node(cx.text(), node, ctx);
+                return measure_node(cx.text(), node, measure_ctx);
             }
             let num_cols = rows.iter().map(|r| r.len()).max().unwrap_or(1);
             let mut col_widths = vec![0.0_f64; num_cols];
@@ -1936,6 +1937,11 @@ pub fn measure_latex<T: Text>(
     display_mode: bool,
     font_family: &str,
 ) -> MathMetrics {
+    let font_size = if font_size.is_finite() && font_size > 0.0 {
+        font_size
+    } else {
+        1.0
+    };
     let ast = parse_latex(input);
     let ctx = RenderCtx {
         font_size,
@@ -1958,6 +1964,11 @@ pub fn draw_latex(
     color: Color,
     font_family: &str,
 ) -> MathMetrics {
+    let font_size = if font_size.is_finite() && font_size > 0.0 {
+        font_size
+    } else {
+        1.0
+    };
     let ast = parse_latex(input);
     let ctx = RenderCtx {
         font_size,
@@ -2114,5 +2125,15 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn unbraced_prefix_commands_never_overflow_stack() {
+        let mut text = piet_cairo::CairoText::new();
+        for cmd in ["\\hat ", "\\frac ", "\\sqrt "] {
+            let deep = cmd.repeat(10_000) + "x";
+            let m = measure_latex(&mut text, &deep, 20.0, false, "serif");
+            assert!(m.width.is_finite() && m.height().is_finite());
+        }
     }
 }

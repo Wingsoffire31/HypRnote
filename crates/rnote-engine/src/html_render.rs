@@ -93,8 +93,14 @@ pub fn build_html_document(html: &str, css: &str, js: &str) -> String {
     // Model-generated HTML/JS is untrusted. Keep rendering local: allow only
     // inline style/script and inline images, block all network destinations.
     const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
+    let safe_css = css
+        .replace("</style", "<\\/style")
+        .replace("</STYLE", "<\\/STYLE");
+    let safe_js = js
+        .replace("</script", "<\\/script")
+        .replace("</SCRIPT", "<\\/SCRIPT");
     format!(
-        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">\n<style>\nhtml, body {{ margin: 0; padding: 0; background: transparent; }}\n{css}\n</style>\n</head>\n<body>\n{html}\n<script>\n{js}\n</script>\n</body>\n</html>\n"
+        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">\n<style>\nhtml, body {{ margin: 0; padding: 0; background: transparent; }}\n{safe_css}\n</style>\n</head>\n<body>\n{html}\n<script>\n{safe_js}\n</script>\n</body>\n</html>\n"
     )
 }
 
@@ -190,6 +196,9 @@ pub fn render_html_artifact(
     fps: u8,
     duration_ms: u32,
 ) -> anyhow::Result<Stroke> {
+    if !pos.is_finite() {
+        anyhow::bail!("HTML graphic position must be finite");
+    }
     let w = if width.is_finite() { width } else { 400.0 }.clamp(32.0, 4096.0);
     let h = if height.is_finite() { height } else { 300.0 }.clamp(32.0, 4096.0);
     let fps = fps.clamp(1, 30);
@@ -247,15 +256,30 @@ pub fn render_html_artifact(
     let h_px = h.round() as u32;
 
     if animate {
-        match capture_animated_frames_cdp(browser, &doc, w_px, h_px, fps, duration_ms) {
+        // Bound per-frame pixel count for animation capture to prevent multi-GB OOM.
+        let max_anim_pixels = 1920.0 * 1080.0;
+        let pixel_count = (w_px as f64) * (h_px as f64);
+        let (anim_w_px, anim_h_px) = if pixel_count > max_anim_pixels {
+            let scale = (max_anim_pixels / pixel_count).sqrt();
+            (
+                ((w_px as f64 * scale).round() as u32).max(32),
+                ((h_px as f64 * scale).round() as u32).max(32),
+            )
+        } else {
+            (w_px, h_px)
+        };
+        match capture_animated_frames_cdp(browser, &doc, anim_w_px, anim_h_px, fps, duration_ms) {
             Ok(frames) if frames.len() > 1 => {
+                let effective_fps = ((frames.len() as f64 * 1000.0) / duration_ms as f64)
+                    .round()
+                    .clamp(1.0, 30.0) as u8;
                 let mut bitmap = BitmapImage::from_image(
                     frames[0].clone(),
                     pos,
                     ImageSizeOption::ImposeSize(Vector2::new(w, h)),
                 );
                 bitmap.animation_frames = frames;
-                bitmap.animation_fps = fps;
+                bitmap.animation_fps = effective_fps;
                 bitmap.html_source = Some(source);
                 return Ok(Stroke::BitmapImage(bitmap));
             }
@@ -265,24 +289,34 @@ pub fn render_html_artifact(
     }
 
     let tmp_dir = tempfile::Builder::new().prefix("rnote_html_").tempdir()?;
+    let user_data_dir = tmp_dir.path().join("profile");
+    std::fs::create_dir_all(&user_data_dir)?;
     let html_path = tmp_dir.path().join("graphic.html");
     let png_path = tmp_dir.path().join("graphic.png");
 
     std::fs::write(&html_path, doc)?;
 
     let screenshot_arg = format!("--screenshot={}", png_path.display());
+    let data_dir_arg = format!("--user-data-dir={}", user_data_dir.display());
     let size_arg = format!("--window-size={w_px},{h_px}");
-    let url_arg = format!("file://{}", html_path.display());
+    let encoded_path = html_path
+        .to_string_lossy()
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F")
+        .replace(' ', "%20");
+    let url_arg = format!("file://{encoded_path}");
 
     let mut child = Command::new(browser)
         .args([
             "--headless",
             "--no-sandbox",
             "--disable-background-networking",
-            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
+            "--host-resolver-rules=MAP * ~NOTFOUND",
             "--disable-gpu",
             "--hide-scrollbars",
             "--default-background-color=00000000",
+            &data_dir_arg,
             &size_arg,
             &screenshot_arg,
             &url_arg,
@@ -364,6 +398,7 @@ fn capture_animated_frames_cdp(
             if stop_clone.load(Ordering::Relaxed) {
                 break;
             }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let mut req_buf = [0u8; 1024];
             let _ = stream.read(&mut req_buf);
             let header = format!(
@@ -490,14 +525,17 @@ fn wait_for_cdp_port(stderr: std::process::ChildStderr, timeout: Duration) -> an
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let reader = BufReader::new(stderr);
+        let mut sent = false;
         for line in reader.lines().map_while(Result::ok) {
-            if let Some(pos) = line.find("DevTools listening on ws://127.0.0.1:") {
+            if !sent
+                && let Some(pos) = line.find("DevTools listening on ws://127.0.0.1:")
+            {
                 let rest = &line[pos + "DevTools listening on ws://127.0.0.1:".len()..];
                 if let Some(port_str) = rest.split('/').next()
                     && let Ok(port) = port_str.parse::<u16>()
                 {
                     let _ = tx.send(port);
-                    break;
+                    sent = true;
                 }
             }
         }
@@ -550,7 +588,7 @@ fn ws_handshake(stream: &mut TcpStream, port: u16, path: &str) -> anyhow::Result
         header_buf.push(byte[0]);
         if header_buf.ends_with(b"\r\n\r\n") {
             let text = String::from_utf8_lossy(&header_buf);
-            if text.contains("101") {
+            if text.lines().next().is_some_and(|line| line.contains(" 101 ")) {
                 return Ok(());
             }
             anyhow::bail!("WebSocket handshake rejected: {text}");
@@ -607,8 +645,8 @@ fn ws_read_text(stream: &mut TcpStream) -> anyhow::Result<String> {
             None
         };
         const MAX_WS_FRAME_BYTES: u64 = 128 * 1024 * 1024;
-        if len > MAX_WS_FRAME_BYTES {
-            anyhow::bail!("CDP WebSocket frame exceeds size limit ({len} bytes)");
+        if len > MAX_WS_FRAME_BYTES || (msg.len() as u64).saturating_add(len) > MAX_WS_FRAME_BYTES {
+            anyhow::bail!("CDP WebSocket message exceeds size limit ({len} bytes)");
         }
         let mut payload = vec![0u8; len as usize];
         stream.read_exact(&mut payload)?;
@@ -687,4 +725,14 @@ mod tests {
         assert!(doc.contains("Content-Security-Policy"));
     }
 
+    #[test]
+    fn build_html_document_escapes_closing_script_and_style_tags() {
+        let doc = super::build_html_document(
+            "<p>hi</p>",
+            "/* </style> */",
+            "const s = '</script><script>alert(1)</script>';",
+        );
+        assert!(!doc.contains("/* </style> */"));
+        assert!(!doc.contains("'</script>"));
+    }
 }
