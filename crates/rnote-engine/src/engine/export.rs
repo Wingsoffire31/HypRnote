@@ -732,23 +732,33 @@ impl Engine {
         let (oneshot_sender, oneshot_receiver) = oneshot::channel::<anyhow::Result<Vec<u8>>>();
         let mut doc_pages_export_prefs = self.config.read().export_prefs.doc_pages_export_prefs;
         doc_pages_export_prefs.export_format = DocPagesExportFormat::Png;
-        doc_pages_export_prefs.bitmap_scalefactor = bitmap_scalefactor.clamp(0.1, 3.0);
-        let mut pages_contents = self.extract_pages_content(doc_pages_export_prefs.page_order);
+
+        let pages = crate::page_html::page_bounds_list(self);
+        let page_info = pages.get(page_index).copied().map(|page_bounds| {
+            let keys = self
+                .store
+                .stroke_keys_as_rendered_intersecting_bounds(page_bounds);
+            let page_content = self
+                .stroke_content_from_sorted_keys(keys)
+                .with_bounds(page_bounds);
+            (page_bounds, page_content)
+        });
+        let total_pages = pages.len();
 
         rayon::spawn(move || {
             let mut result = || -> anyhow::Result<Vec<u8>> {
-                if page_index >= pages_contents.len() {
-                    anyhow::bail!(
-                        "page_index {page_index} out of range ({} pages)",
-                        pages_contents.len()
-                    );
-                }
+                let Some((page_bounds, page_content)) = page_info else {
+                    anyhow::bail!("page_index {page_index} out of range ({total_pages} pages)");
+                };
                 use p2d::bounding_volume::BoundingVolume;
-                let page_content = pages_contents.swap_remove(page_index);
-                let bounds = page_content
-                    .bounds()
-                    .ok_or_else(|| anyhow::anyhow!("Page {page_index} has no bounds."))?
-                    .loosened(DocPagesExportPrefs::MARGIN);
+                let bounds = page_bounds.loosened(DocPagesExportPrefs::MARGIN);
+                // Cap pixel dimensions so large/zoomed pages never trigger Cairo NoMemory.
+                const MAX_PAGE_PNG_DIM: f64 = 4096.0;
+                let max_extent = bounds.extents()[0].max(bounds.extents()[1]).max(1.0);
+                let max_safe_scale = (MAX_PAGE_PNG_DIM / max_extent).min(3.0);
+                let scale = bitmap_scalefactor.clamp(0.1, max_safe_scale.max(0.1));
+                doc_pages_export_prefs.bitmap_scalefactor = scale;
+
                 crate::Image::gen_with_cairo(
                     |cairo_cx| {
                         page_content.draw_to_cairo(
@@ -757,11 +767,11 @@ impl Engine {
                             doc_pages_export_prefs.with_pattern,
                             doc_pages_export_prefs.optimize_printing,
                             DocPagesExportPrefs::MARGIN,
-                            doc_pages_export_prefs.bitmap_scalefactor,
+                            scale,
                         )
                     },
                     bounds,
-                    doc_pages_export_prefs.bitmap_scalefactor,
+                    scale,
                 )?
                 .into_encoded_bytes(
                     image::ImageFormat::Png,

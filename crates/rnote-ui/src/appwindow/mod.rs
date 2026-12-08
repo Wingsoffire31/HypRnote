@@ -375,12 +375,16 @@ impl RnAppWindow {
         if widget_flags.view_modified {
             canvas.queue_allocate();
         }
+        if widget_flags.view_modified || widget_flags.resize || widget_flags.zoomed {
+            self.refresh_page_indicators(canvas);
+        }
         if widget_flags.zoomed_temporarily {
             let total_zoom = canvas.engine_ref().camera.total_zoom();
 
             self.main_header()
                 .canvasmenu()
                 .refresh_zoom_reset_label(total_zoom);
+            self.refresh_page_indicators(&canvas);
             canvas.queue_resize();
         }
         if widget_flags.zoomed {
@@ -391,6 +395,7 @@ impl RnAppWindow {
             self.main_header()
                 .canvasmenu()
                 .refresh_zoom_reset_label(total_zoom);
+            self.refresh_page_indicators(&canvas);
             canvas.queue_resize();
         }
         if widget_flags.deselect_color_setters {
@@ -466,6 +471,32 @@ impl RnAppWindow {
     }
 
     /// Get the active (selected) tab page child.
+    pub(crate) fn jump_to_page(&self, page_num: usize) {
+        let Some(canvas) = self.active_tab_canvas() else {
+            return;
+        };
+        let parent_width = canvas.parent().map(|p| p.width() as f64);
+        let widget_flags = canvas.engine_mut().go_to_page(page_num, parent_width);
+        self.handle_widget_flags(widget_flags, &canvas);
+    }
+
+    pub(crate) fn refresh_page_indicators(&self, canvas: &RnCanvas) {
+        let Some(active) = self.active_tab_canvas() else {
+            return;
+        };
+        if &active != canvas {
+            return;
+        }
+        let (current, total) = canvas.engine_ref().current_page_info();
+        self.imp()
+            .ai_chat_panel
+            .get()
+            .refresh_page_indicator(current, total);
+        self.main_header()
+            .canvasmenu()
+            .refresh_page_indicator(current, total);
+    }
+
     pub(crate) fn active_tab_wrapper(&self) -> Option<RnCanvasWrapper> {
         self.active_tab_page()
             .map(|c| c.child().downcast::<RnCanvasWrapper>().unwrap())
@@ -860,6 +891,7 @@ impl RnAppWindow {
             self.main_header()
                 .canvasmenu()
                 .refresh_zoom_reset_label(total_zoom);
+            self.refresh_page_indicators(&canvas);
             self.set_pen_style(pen_style);
             self.set_pen_sounds(pen_sounds);
             self.set_snap_positions(snap_positions);

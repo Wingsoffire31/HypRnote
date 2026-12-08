@@ -1198,7 +1198,15 @@ pub fn execute_engine_tool_ref(
         }
         "rnote_list_pages" => {
             let pages = crate::page_html::list_pages_summary(engine);
-            Ok((serde_json::json!({ "pages": pages }), WidgetFlags::default()))
+            let (current_page, total_pages) = engine.current_page_info();
+            Ok((
+                serde_json::json!({
+                    "current_page": current_page,
+                    "total_pages": total_pages,
+                    "pages": pages,
+                }),
+                WidgetFlags::default(),
+            ))
         }
         "rnote_read_page" => {
             let page_index = match args.get("page_index").and_then(|v| v.as_u64()) {

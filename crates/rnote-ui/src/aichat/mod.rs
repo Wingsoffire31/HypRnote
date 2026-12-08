@@ -2,9 +2,10 @@ use crate::appwindow::RnAppWindow;
 use adw::prelude::*;
 use gettextrs::gettext;
 use gtk4::{
-    Align, Box as GtkBox, Button, CheckButton, DropDown, EventControllerKey, Label, Orientation,
-    PasswordEntry, PolicyType, Revealer, RevealerTransitionType, ScrolledWindow, Separator,
-    StringList, TextView, ToggleButton, WrapMode, gdk, glib, glib::clone, subclass::prelude::*,
+    Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, EventControllerKey, InputPurpose,
+    Label, Orientation, PasswordEntry, PolicyType, Revealer, RevealerTransitionType,
+    ScrolledWindow, Separator, StringList, TextView, ToggleButton, WrapMode, gdk, glib,
+    glib::clone, subclass::prelude::*,
 };
 use image::{GenericImageView, imageops::FilterType, ImageFormat};
 use serde::{Deserialize, Serialize};
@@ -34,7 +35,7 @@ const DEFAULT_MODELS: &[&str] = &[
     "mistralai/mistral-small-3.1-24b-instruct:free",
 ];
 
-const MAX_TOOL_ROUNDS: usize = 16;
+const MAX_TOOL_ROUNDS: usize = 20;
 const MAX_OPENROUTER_PAYLOAD_BYTES: usize = 7_500_000;
 const MAX_TOOL_RESULT_TRIM_CHARS: usize = 120_000;
 const MAX_HTTP_RETRIES: usize = 3;
@@ -180,36 +181,59 @@ fn sanitize_history_images(value: &mut serde_json::Value) {
     }
 }
 
-/// Builds a bounded summary of the active note for the system prompt.
+/// Builds a fast, bounded summary of the active note for the system prompt.
+/// Avoids serializing all strokes across large notebooks; only includes document
+/// metadata and a small page window around the current viewport.
 fn compact_context_json(appwindow: &RnAppWindow) -> Option<String> {
     let canvas = appwindow.active_tab_canvas()?;
     let engine_ref = canvas.try_engine_ref().ok()?;
+    let (current_page, total_pages) = engine_ref.current_page_info();
+    let doc = &engine_ref.document;
+    let vp = engine_ref.camera.viewport();
+
+    let all_pages = rnote_engine::page_html::list_pages_summary(&engine_ref);
+    let current_idx = current_page.saturating_sub(1);
+    let win_start = current_idx.saturating_sub(2);
+    let win_end = (current_idx + 3).min(all_pages.len());
+    let pages_window = all_pages
+        .get(win_start..win_end)
+        .unwrap_or(&[])
+        .to_vec();
+
     let mut value = serde_json::json!({
-        "inspect": rnote_engine::mcp::inspect_engine(&engine_ref),
-        "pages": rnote_engine::page_html::list_pages_summary(&engine_ref),
+        "current_page": current_page,
+        "total_pages": total_pages,
+        "stroke_count": engine_ref.store.n_strokes(),
+        "document": {
+            "format_width": doc.config.format.width(),
+            "format_height": doc.config.format.height(),
+            "format_dpi": doc.config.format.dpi(),
+            "width": doc.width,
+            "height": doc.height,
+        },
+        "camera": {
+            "zoom": engine_ref.camera.total_zoom(),
+            "viewport": [vp.mins.x, vp.mins.y, vp.extents().x, vp.extents().y],
+        },
+        "nearby_pages": pages_window,
     });
-    if let Some(path) = canvas.output_file().and_then(|file| file.path()) {
-        if let Some(map) = value.as_object_mut() {
-            map.insert(
-                "active_file_path".to_string(),
-                serde_json::json!(path.display().to_string()),
-            );
-        }
+    if let Some(path) = canvas.output_file().and_then(|file| file.path())
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert(
+            "active_file_path".to_string(),
+            serde_json::json!(path.display().to_string()),
+        );
     }
 
-    for (items, string_chars) in [(200, 400), (80, 300), (30, 200), (10, 120), (3, 80)] {
-        let mut trimmed = value.clone();
-        trim_json_value(&mut trimmed, items, string_chars);
-        let json = trimmed.to_string();
-        if json.chars().count() <= MAX_CONTEXT_JSON_CHARS {
-            return Some(json);
-        }
+    let json = value.to_string();
+    if json.chars().count() <= MAX_CONTEXT_JSON_CHARS {
+        return Some(json);
     }
 
-    let mut trimmed = value;
-    trim_json_value(&mut trimmed, 1, 40);
+    trim_json_value(&mut value, 10, 160);
     Some(
-        trimmed
+        value
             .to_string()
             .chars()
             .take(MAX_CONTEXT_JSON_CHARS)
@@ -372,7 +396,7 @@ pub(crate) fn parse_chat_completion_response(
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("Missing choices[0].message in OpenRouter response"))?;
 
-    let content = msg
+    let mut content = msg
         .get("content")
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -383,6 +407,15 @@ pub(crate) fn parse_chat_completion_response(
         Some(tc) if !tc.is_null() => serde_json::from_value(tc.clone())?,
         _ => Vec::new(),
     };
+
+    if content.is_none() && tool_calls.is_empty() {
+        content = msg
+            .get("reasoning")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
 
     Ok(ChatCompletionResponse {
         content,
@@ -539,30 +572,14 @@ fn trim_history_for_payload_limit(history: &mut [serde_json::Value]) -> bool {
     changed
 }
 
-fn send_chat_completion_http(
+fn post_openrouter_chat_http(
     api_key: &str,
-    model: &str,
-    messages: &[serde_json::Value],
-    tools: &serde_json::Value,
+    payload_bytes: &[u8],
+    timeout_secs: &str,
     cancel_flag: &AtomicBool,
 ) -> Result<ChatCompletionResponse, ChatRequestError> {
     if cancel_flag.load(Ordering::Relaxed) {
         return Err(ChatRequestError::Cancelled);
-    }
-
-    let payload = serde_json::json!({
-        "model": model,
-        "messages": messages,
-        "tools": tools,
-        "tool_choice": "auto",
-    });
-    let payload_bytes = serde_json::to_vec(&payload)
-        .map_err(|e| ChatRequestError::NonRetryable(e.to_string()))?;
-
-    if payload_bytes.len() > MAX_OPENROUTER_PAYLOAD_BYTES {
-        return Err(ChatRequestError::PayloadTooLarge {
-            bytes: payload_bytes.len(),
-        });
     }
 
     let auth_cfg = write_curl_auth_config(api_key)
@@ -570,8 +587,11 @@ fn send_chat_completion_http(
 
     let mut child = Command::new("curl")
         .arg("-sS")
+        .arg("--http1.1")
+        .arg("--connect-timeout")
+        .arg("15")
         .arg("-m")
-        .arg("90")
+        .arg(timeout_secs)
         .arg("-w")
         .arg("\n%{http_code}")
         .arg("-X")
@@ -580,6 +600,8 @@ fn send_chat_completion_http(
         .arg(&auth_cfg.0)
         .arg("-H")
         .arg("Content-Type: application/json")
+        .arg("-H")
+        .arg("Expect:")
         .arg("-H")
         .arg("HTTP-Referer: https://github.com/flxzt/rnote")
         .arg("-H")
@@ -595,7 +617,7 @@ fn send_chat_completion_http(
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(&payload_bytes)
+            .write_all(payload_bytes)
             .map_err(|e| ChatRequestError::Retryable(format!("Failed to write request: {e}")))?;
     }
 
@@ -661,6 +683,35 @@ fn send_chat_completion_http(
         .map_err(|e| ChatRequestError::Retryable(e.to_string()))
 }
 
+fn send_chat_completion_http(
+    api_key: &str,
+    model: &str,
+    messages: &[serde_json::Value],
+    tools: &serde_json::Value,
+    cancel_flag: &AtomicBool,
+) -> Result<ChatCompletionResponse, ChatRequestError> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(ChatRequestError::Cancelled);
+    }
+
+    let payload = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": "auto",
+    });
+    let payload_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| ChatRequestError::NonRetryable(e.to_string()))?;
+
+    if payload_bytes.len() > MAX_OPENROUTER_PAYLOAD_BYTES {
+        return Err(ChatRequestError::PayloadTooLarge {
+            bytes: payload_bytes.len(),
+        });
+    }
+
+    post_openrouter_chat_http(api_key, &payload_bytes, "180", cancel_flag)
+}
+
 /// Rough capability check: OCR requires a vision-capable model.
 fn is_vision_model(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
@@ -679,7 +730,13 @@ fn is_vision_model(model: &str) -> bool {
 }
 
 /// Sends a rendered page to a vision-capable model and returns the transcript.
-fn send_ocr_http(api_key: &str, model: &str, page_b64: &str, language: &str) -> anyhow::Result<String> {
+fn send_ocr_http(
+    api_key: &str,
+    model: &str,
+    page_b64: &str,
+    language: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<String, ChatRequestError> {
     let payload = serde_json::json!({
         "model": model,
         "messages": [{
@@ -699,61 +756,37 @@ fn send_ocr_http(api_key: &str, model: &str, page_b64: &str, language: &str) -> 
         }],
         "max_tokens": 2048,
     });
-    let payload_bytes = serde_json::to_vec(&payload)?;
-    let auth_cfg = write_curl_auth_config(api_key)?;
+    let payload_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| ChatRequestError::NonRetryable(e.to_string()))?;
 
-    let mut child = Command::new("curl")
-        .arg("-sS")
-        .arg("-m")
-        .arg("120")
-        .arg("-w")
-        .arg("\n%{http_code}")
-        .arg("-X")
-        .arg("POST")
-        .arg("-K")
-        .arg(&auth_cfg.0)
-        .arg("-H")
-        .arg("Content-Type: application/json")
-        .arg("-d")
-        .arg("@-")
-        .arg("https://openrouter.ai/api/v1/chat/completions")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let write_res = if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&payload_bytes)
-    } else {
-        Ok(())
-    };
-    let out = child.wait_with_output()?;
-    write_res?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("curl failed: {}", err.trim());
-    }
-
-    let raw = String::from_utf8(out.stdout)?;
-    let (status, body) = split_http_status(&raw);
-    if let Some(code) = status
-        && code >= 400
-    {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(body)
-            && let Some(message) = value
-                .get("error")
-                .and_then(|error| error.get("message"))
-                .and_then(|message| message.as_str())
-        {
-            anyhow::bail!("OpenRouter HTTP {code}: {message}");
+    let mut attempt = 0usize;
+    loop {
+        match post_openrouter_chat_http(api_key, &payload_bytes, "120", cancel_flag) {
+            Ok(reply) => {
+                return reply.content.ok_or_else(|| {
+                    ChatRequestError::NonRetryable("OCR returned no text".to_string())
+                });
+            }
+            Err(ChatRequestError::Retryable(msg)) if attempt < MAX_HTTP_RETRIES => {
+                attempt += 1;
+                let wait_ms = RETRY_BASE_DELAY_MS * (attempt as u64);
+                let mut waited = 0u64;
+                while waited < wait_ms {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return Err(ChatRequestError::Cancelled);
+                    }
+                    let step = (wait_ms - waited).min(120);
+                    std::thread::sleep(Duration::from_millis(step));
+                    waited += step;
+                }
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err(ChatRequestError::Cancelled);
+                }
+                debug!("Retrying OCR request after transient error: {msg}");
+            }
+            Err(err) => return Err(err),
         }
-        anyhow::bail!("OpenRouter HTTP {code}");
     }
-
-    let reply = parse_chat_completion_response(body)?;
-    reply
-        .content
-        .ok_or_else(|| anyhow::anyhow!("OCR returned no text"))
 }
 
 mod imp {
@@ -773,6 +806,8 @@ mod imp {
         pub(crate) syncing_model: Cell<bool>,
 
         pub(crate) settings_revealer: Revealer,
+        pub(crate) page_entry: Entry,
+        pub(crate) page_total_label: Label,
         pub(crate) api_key_entry: PasswordEntry,
         pub(crate) include_context_check: CheckButton,
         pub(crate) model_dropdown: DropDown,
@@ -799,6 +834,8 @@ mod imp {
                 syncing_model: Cell::new(false),
 
                 settings_revealer: Revealer::new(),
+                page_entry: Entry::new(),
+                page_total_label: Label::new(Some("/ 1")),
                 api_key_entry: PasswordEntry::new(),
                 include_context_check: CheckButton::with_label(&gettext("Include note context")),
                 model_dropdown: DropDown::new(None::<StringList>, None::<gtk4::Expression>),
@@ -868,6 +905,22 @@ impl RnAiChatPanel {
         title.set_hexpand(true);
         title.add_css_class("heading");
 
+        imp.page_entry.set_width_chars(3);
+        imp.page_entry.set_max_width_chars(4);
+        gtk4::prelude::EditableExt::set_alignment(&imp.page_entry, 0.5);
+        imp.page_entry.set_input_purpose(InputPurpose::Digits);
+        imp.page_entry.set_text("1");
+        imp.page_entry.set_tooltip_text(Some(&gettext(
+            "Current page — enter a page number and press Enter to jump",
+        )));
+        imp.page_total_label.add_css_class("dim-label");
+        imp.page_total_label.add_css_class("caption");
+
+        let page_box = GtkBox::new(Orientation::Horizontal, 4);
+        page_box.set_valign(Align::Center);
+        page_box.append(&imp.page_entry);
+        page_box.append(&imp.page_total_label);
+
         let clear_btn = Button::from_icon_name("edit-clear-all-symbolic");
         clear_btn.set_tooltip_text(Some(&gettext("Clear chat")));
         clear_btn.add_css_class("flat");
@@ -878,6 +931,7 @@ impl RnAiChatPanel {
         settings_btn.add_css_class("flat");
 
         header.append(&title);
+        header.append(&page_box);
         header.append(&clear_btn);
         header.append(&settings_btn);
         self.append(&header);
@@ -1091,6 +1145,35 @@ impl RnAiChatPanel {
 
     pub(crate) fn init(&self, appwindow: &RnAppWindow) {
         self.imp().appwindow.set(Some(appwindow));
+
+        self.imp().page_entry.connect_activate(clone!(
+            #[weak(rename_to = panel)]
+            self,
+            move |entry| {
+                let Ok(page) = entry.text().trim().parse::<usize>() else {
+                    return;
+                };
+                if page < 1 {
+                    return;
+                }
+                if let Some(appwindow) = panel.imp().appwindow.upgrade() {
+                    appwindow.jump_to_page(page);
+                }
+            }
+        ));
+
+        if let Some(canvas) = appwindow.active_tab_canvas() {
+            let (current, total) = canvas.engine_ref().current_page_info();
+            self.refresh_page_indicator(current, total);
+        }
+    }
+
+    pub(crate) fn refresh_page_indicator(&self, current: usize, total: usize) {
+        let imp = self.imp();
+        imp.page_total_label.set_text(&format!("/ {total}"));
+        if !imp.page_entry.has_focus() {
+            imp.page_entry.set_text(&current.to_string());
+        }
     }
 
     fn save_current_config(&self) {
@@ -1290,7 +1373,7 @@ impl RnAiChatPanel {
         let generation = imp.generation.get();
         let panel_weak = self.downgrade();
         glib::spawn_future_local(async move {
-            const BASE_SYS_PROMPT: &str = "You are HyprNote's built-in agentic AI assistant. Each notebook page is represented as inspectable, editable HTML containing embedded handwriting SVGs, Markdown/LaTeX text blocks, shapes, images, and HTML/CSS/JS artifacts.\n\nUse coding-agent tools to inspect and edit notebooks:\n- `rnote_list_pages` / `rnote_read_page` / `rnote_grep_pages`: inspect pages line-by-line (including handwriting SVGs, text, shapes, images, and artifact code).\n- `rnote_render_page`: render a single page (`page_index`, default `bitmap_scalefactor: 0.5`) as a PNG image so you can visually read handwriting, diagrams, and layout quickly.\n- `rnote_edit_page` / `rnote_write_page`: edit or rewrite a page's HTML and sync changes live to the open document (or directly into a closed `.rnote` file if `file_path` is provided).\n- `rnote_add_html_graphic` / `rnote_list_html_graphics` / `rnote_get_html_graphic` / `rnote_update_html_graphic`: create and edit rich (including animated CSS/JS) HTML artifacts.\n- `rnote_add_text` / `rnote_update_text` / `rnote_add_shape` / `rnote_edit_shape` / `rnote_move_strokes` / `rnote_delete_strokes` / `rnote_set_background`.\n\nAlways inspect the relevant page(s) with `rnote_list_pages` and `rnote_read_page` (and `rnote_render_page` when you need to visually see handwriting/drawings) before making edits so you avoid overlapping existing content.";
+            const BASE_SYS_PROMPT: &str = "You are HyprNote's built-in AI assistant, specialized in 4 core tasks:\n1. **Summarizing (Zusammenfassen):** Give clear, structured summaries (key points, formulas, definitions) of the requested page(s) or topic.\n2. **HTML Animations (HTML-Animationen):** Create interactive/animated diagrams and visualizations with `rnote_add_html_graphic` / `rnote_update_html_graphic` (`animated: true`, clean CSS/JS, high contrast, explicit `width`/`height` placed in free space without overlapping existing strokes).\n3. **Handwriting Recognition (Handschrifterkennung):** Read handwritten pages accurately. Use `rnote_render_page` (`page_index` is 0-based = `current_page - 1`) for vision models, or `rnote_ocr_page` for text-only models. Avoid calling `rnote_read_page` on handwriting-heavy pages unless you specifically need to edit raw HTML.\n4. **Study Tips (Tipps):** Provide concise, practical learning tips, corrections, and exam hints when helpful.\n\nEfficiency rules:\n- Answer directly if the provided context (`current_page`, `total_pages`, `nearby_pages`) already has what you need.\n- Inspect only the specific page(s) required (`rnote_list_pages` / `rnote_grep_pages` for text, `rnote_render_page` or `rnote_ocr_page` for handwriting) rather than dumping the entire notebook. You can batch multiple `rnote_render_page` calls (2–3 pages at a time) in one turn so you don't burn tool rounds.\n- Reply in the user's language (German if the user writes German).";
             let tools = rnote_engine::mcp::openai_tools_schema();
             let first_round_sys_prompt = context_json.as_ref().map(|ctx| {
                 format!("{BASE_SYS_PROMPT}\n\nCurrent active note state (JSON):\n{ctx}")
@@ -1894,8 +1977,15 @@ impl RnAiChatPanel {
                                                         } else {
                                                             DEFAULT_MODELS[0].to_string()
                                                         };
+                                                        let cancel_ocr = cancel_flag.clone();
                                                         match blocking::unblock(move || {
-                                                            send_ocr_http(&api_key, &model, &b64, &language)
+                                                            send_ocr_http(
+                                                                &api_key,
+                                                                &model,
+                                                                &b64,
+                                                                &language,
+                                                                &cancel_ocr,
+                                                            )
                                                         })
                                                         .await
                                                         {
@@ -1910,14 +2000,25 @@ impl RnAiChatPanel {
                                                                     return;
                                                                 }
                                                                 Ok((
-                                                                serde_json::json!({
-                                                                    "page_index": page_idx,
-                                                                    "text": text
-                                                                }),
-                                                                rnote_engine::WidgetFlags::default(),
-                                                            ))
+                                                                    serde_json::json!({
+                                                                        "page_index": page_idx,
+                                                                        "text": text
+                                                                    }),
+                                                                    rnote_engine::WidgetFlags::default(),
+                                                                ))
                                                             }
-                                                            Err(e) => Err(e),
+                                                            Err(ChatRequestError::Cancelled) => {
+                                                                return;
+                                                            }
+                                                            Err(ChatRequestError::Retryable(m))
+                                                            | Err(ChatRequestError::NonRetryable(m)) => {
+                                                                Err(anyhow::anyhow!("{m}"))
+                                                            }
+                                                            Err(ChatRequestError::PayloadTooLarge {
+                                                                bytes,
+                                                            }) => Err(anyhow::anyhow!(
+                                                                "OCR payload too large ({bytes} bytes)"
+                                                            )),
                                                         }
                                                     }
                                                     None => Err(anyhow::anyhow!("Failed to prepare page image for OCR")),
@@ -1933,7 +2034,12 @@ impl RnAiChatPanel {
                                     }
                                 }
                                 Ok(args) if tc.function.name == "rnote_render_page" => {
-                                    if let Some(page_index) =
+                                    if !is_vision_model(&cfg.model) {
+                                        Err(anyhow::anyhow!(
+                                            "Selected model '{}' is text-only and cannot view PNG images. Use `rnote_ocr_page` instead.",
+                                            cfg.model
+                                        ))
+                                    } else if let Some(page_index) =
                                         args.get("page_index").and_then(|v| v.as_u64())
                                     {
                                         let page_idx = page_index as usize;
@@ -2095,6 +2201,11 @@ impl RnAiChatPanel {
             }
 
             if let Some(panel) = panel_weak.upgrade() {
+                panel.append_bubble(
+                    &gettext("Notice"),
+                    &gettext("Stopped after reaching the maximum number of tool steps."),
+                    true,
+                );
                 panel.set_status("");
                 panel.set_busy_ui(false);
             }

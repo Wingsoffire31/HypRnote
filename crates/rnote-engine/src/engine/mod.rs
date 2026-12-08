@@ -687,6 +687,60 @@ impl Engine {
         self.camera_set_offset_expand(new_offset)
     }
 
+    /// Returns `(current_page, total_pages)` (1-based) for the current camera viewport.
+    pub fn current_page_info(&self) -> (usize, usize) {
+        let pages = self.document.pages_bounds(SplitOrder::RowMajor);
+        let total = pages.len().max(1);
+        if pages.is_empty() {
+            return (1, 1);
+        }
+        let viewport = self.camera.viewport();
+        let center = viewport.center();
+
+        if let Some(idx) = pages.iter().position(|p| p.contains_local_point(center.into())) {
+            return (idx + 1, total);
+        }
+
+        // Fall back to the page nearest to the viewport center.
+        let nearest = pages
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.center() - center).length_squared();
+                let db = (b.center() - center).length_squared();
+                da.total_cmp(&db)
+            })
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+
+        (nearest + 1, total)
+    }
+
+    /// Scrolls the camera to the given 1-based page number.
+    pub fn go_to_page(&mut self, page_num: usize, parent_width: Option<f64>) -> WidgetFlags {
+        let pages = self.document.pages_bounds(SplitOrder::RowMajor);
+        if pages.is_empty() {
+            return WidgetFlags::default();
+        }
+        let idx = page_num.saturating_sub(1).min(pages.len() - 1);
+        let page = pages[idx];
+        let zoom = self.camera.zoom();
+
+        let x = if let Some(parent_width) = parent_width {
+            if page.extents()[0] * zoom <= parent_width {
+                (page.center()[0] * zoom) - parent_width * 0.5
+            } else {
+                (page.mins[0] - Document::SHADOW_WIDTH) * zoom
+            }
+        } else {
+            (page.mins[0] - Document::SHADOW_WIDTH) * zoom
+        };
+        let y = (page.mins[1] - Document::SHADOW_WIDTH) * zoom;
+
+        let widget_flags = self.camera_set_offset_expand(Vector2::new(x, y));
+        widget_flags | self.update_rendering_current_viewport()
+    }
+
     /// Resize the doc when in autoexpanding layouts. called e.g. when finishing a new stroke.
     ///
     /// Background rendering then needs to be updated.
