@@ -13,9 +13,21 @@ use rnote_engine::mcp::{
     McpIpcRequest, McpIpcResponse, McpOpenTabInfo, apply_mutation, default_ipc_socket_path,
     inspect_engine,
 };
-use std::io::{BufRead, BufReader, Write};
-use std::sync::mpsc;
+use std::io::{BufRead, BufReader, Read as _, Write};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
+use std::time::Duration;
 use tracing::{debug, error, warn};
+
+/// Maximum size of one IPC request line (8 MiB).
+const MAX_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum number of simultaneously connected MCP clients.
+const MAX_CLIENTS: usize = 8;
+/// Maximum time to wait for the GTK main thread to answer.
+const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A unit of work sent from an IPC client thread to the GTK main thread.
 ///
@@ -63,10 +75,20 @@ pub(crate) fn start_ipc_server(app_weak: glib::WeakRef<RnApp>) {
         }
     });
 
+    let active_clients = Arc::new(AtomicUsize::new(0));
+
     std::thread::Builder::new()
         .name("rnote-mcp-ipc".to_string())
         .spawn(move || {
             let sock_path = default_ipc_socket_path();
+            if let Some(parent) = sock_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
             if sock_path.exists() {
                 // Only remove stale socket if no live instance is listening on it.
                 if UnixStream::connect(&sock_path).is_ok() {
@@ -89,14 +111,28 @@ pub(crate) fn start_ipc_server(app_weak: glib::WeakRef<RnApp>) {
                     return;
                 }
             };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+            }
             debug!("MCP IPC server listening on '{}'", sock_path.display());
 
             for stream in listener.incoming() {
                 let Ok(stream) = stream else {
                     continue;
                 };
+                if active_clients.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
+                    active_clients.fetch_sub(1, Ordering::SeqCst);
+                    warn!("MCP IPC client limit reached, dropping connection");
+                    continue;
+                }
                 let tx = tx.clone();
-                std::thread::spawn(move || handle_client(stream, tx));
+                let active_clients = active_clients.clone();
+                std::thread::spawn(move || {
+                    handle_client(stream, tx);
+                    active_clients.fetch_sub(1, Ordering::SeqCst);
+                });
             }
         })
         .ok();
@@ -113,7 +149,7 @@ fn handle_client(
     let Ok(reader_stream) = stream.try_clone() else {
         return;
     };
-    let mut reader = BufReader::new(reader_stream);
+    let mut reader = BufReader::new(reader_stream).take(MAX_REQUEST_BYTES);
     let mut writer = stream;
     let mut line = String::new();
 
@@ -144,9 +180,9 @@ fn dispatch_to_main_thread(
         return McpIpcResponse::err("GTK main thread dispatch channel is closed".to_string());
     }
 
-    resp_rx
-        .recv()
-        .unwrap_or_else(|e| McpIpcResponse::err(format!("GTK main thread dispatch failed: {e}")))
+    resp_rx.recv_timeout(DISPATCH_TIMEOUT).unwrap_or_else(|e| {
+        McpIpcResponse::err(format!("GTK main thread dispatch failed: {e}"))
+    })
 }
 
 fn collect_tabs(app: &RnApp) -> Vec<(usize, usize, bool, RnCanvas)> {

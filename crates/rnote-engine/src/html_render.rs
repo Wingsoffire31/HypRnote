@@ -22,6 +22,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+use tracing::warn;
 
 fn default_artifact_width() -> f64 {
     400.0
@@ -77,21 +78,23 @@ pub fn should_animate(html: &str, css: &str, js: &str, explicit: Option<bool>) -
     if let Some(flag) = explicit {
         return flag;
     }
+    // Only unambiguous markers count: generic `animation:` or `setInterval`
+    // occur in comments and strings all the time and triggered the expensive
+    // CDP capture path for static artifacts.
     let css_l = css.to_ascii_lowercase();
-    let html_l = html.to_ascii_lowercase();
+    let js_l = js.to_ascii_lowercase();
     css_l.contains("@keyframes")
-        || css_l.contains("animation:")
-        || css_l.contains("animation-name:")
-        || html_l.contains("<animate")
-        || html_l.contains("<set ")
-        || js.contains("requestAnimationFrame")
-        || js.contains("setInterval")
+        || html.to_ascii_lowercase().contains("<animate")
+        || js_l.contains("requestanimationframe")
 }
 
 /// Wraps HTML, CSS, and JavaScript into a self-contained HTML5 document.
 pub fn build_html_document(html: &str, css: &str, js: &str) -> String {
+    // Model-generated HTML/JS is untrusted. Keep rendering local: allow only
+    // inline style/script and inline images, block all network destinations.
+    const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
     format!(
-        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<style>\nhtml, body {{ margin: 0; padding: 0; background: transparent; }}\n{css}\n</style>\n</head>\n<body>\n{html}\n<script>\n{js}\n</script>\n</body>\n</html>\n"
+        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">\n<style>\nhtml, body {{ margin: 0; padding: 0; background: transparent; }}\n{css}\n</style>\n</head>\n<body>\n{html}\n<script>\n{js}\n</script>\n</body>\n</html>\n"
     )
 }
 
@@ -135,9 +138,9 @@ fn ensure_svg_xmlns(svg: &str) -> Cow<'_, str> {
 }
 
 fn find_headless_browser() -> Option<&'static str> {
-    static CACHED_BROWSER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    if let Some(&bin) = CACHED_BROWSER.get() {
-        return Some(bin);
+    static CACHED_BROWSER: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    if let Some(cached) = CACHED_BROWSER.get() {
+        return *cached;
     }
     const CANDIDATES: &[&str] = &[
         "chromium",
@@ -152,10 +155,11 @@ fn find_headless_browser() -> Option<&'static str> {
             .output()
             .is_ok_and(|out| out.status.success())
         {
-            let _ = CACHED_BROWSER.set(*bin);
+            let _ = CACHED_BROWSER.set(Some(*bin));
             return Some(*bin);
         }
     }
+    let _ = CACHED_BROWSER.set(None);
     None
 }
 
@@ -242,20 +246,22 @@ pub fn render_html_artifact(
     let w_px = w.round() as u32;
     let h_px = h.round() as u32;
 
-    if animate
-        && let Ok(frames) =
-            capture_animated_frames_cdp(browser, &doc, w_px, h_px, fps, duration_ms)
-        && frames.len() > 1
-    {
-        let mut bitmap = BitmapImage::from_image(
-            frames[0].clone(),
-            pos,
-            ImageSizeOption::ImposeSize(Vector2::new(w, h)),
-        );
-        bitmap.animation_frames = frames;
-        bitmap.animation_fps = fps;
-        bitmap.html_source = Some(source);
-        return Ok(Stroke::BitmapImage(bitmap));
+    if animate {
+        match capture_animated_frames_cdp(browser, &doc, w_px, h_px, fps, duration_ms) {
+            Ok(frames) if frames.len() > 1 => {
+                let mut bitmap = BitmapImage::from_image(
+                    frames[0].clone(),
+                    pos,
+                    ImageSizeOption::ImposeSize(Vector2::new(w, h)),
+                );
+                bitmap.animation_frames = frames;
+                bitmap.animation_fps = fps;
+                bitmap.html_source = Some(source);
+                return Ok(Stroke::BitmapImage(bitmap));
+            }
+            Ok(_) => warn!("Animation capture produced a single frame, falling back to a static image"),
+            Err(e) => warn!("Animation capture failed ({e}), falling back to a static image"),
+        }
     }
 
     let tmp_dir = tempfile::Builder::new().prefix("rnote_html_").tempdir()?;
@@ -272,6 +278,8 @@ pub fn render_html_artifact(
         .args([
             "--headless",
             "--no-sandbox",
+            "--disable-background-networking",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
             "--disable-gpu",
             "--hide-scrollbars",
             "--default-background-color=00000000",
@@ -376,6 +384,8 @@ fn capture_animated_frames_cdp(
         .args([
             "--headless",
             "--no-sandbox",
+            "--disable-background-networking",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
             "--disable-gpu",
             "--hide-scrollbars",
             "--remote-debugging-port=0",
@@ -423,7 +433,11 @@ fn capture_animated_frames_cdp(
         std::thread::sleep(Duration::from_millis(120));
 
         let total_frames = ((fps as u32 * duration_ms) / 1000).clamp(2, 60) as usize;
-        let frame_interval = Duration::from_millis((1000 / fps as u64).max(33));
+        // The frame count is capped, so stretch the interval to still cover the
+        // requested animation duration.
+        let frame_interval = Duration::from_millis(
+            (duration_ms.max(total_frames as u32) / total_frames as u32).max(16) as u64,
+        );
         let mut frames = Vec::with_capacity(total_frames);
 
         for idx in 0..total_frames {
@@ -666,4 +680,11 @@ mod tests {
         let multi = r#"<svg width="10" height="10"></svg><svg width="20" height="20"></svg>"#;
         assert!(extract_inline_svg(multi).is_none());
     }
+    #[test]
+    fn document_csp_blocks_network() {
+        let doc = super::build_html_document("<p>hi</p>", "p { color: red }", "console.log(1)");
+        assert!(doc.contains("connect-src 'none'"));
+        assert!(doc.contains("Content-Security-Policy"));
+    }
+
 }

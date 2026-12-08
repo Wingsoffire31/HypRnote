@@ -95,6 +95,8 @@ mod imp {
         pub(crate) output_file_expect_write_gen: Cell<u64>,
         pub(crate) save_in_progress: Cell<bool>,
         pub(crate) pdf_sync_in_progress: Cell<bool>,
+        /// A save arrived while a PDF export was running.
+        pub(crate) pdf_sync_pending: Cell<bool>,
         pub(crate) unsaved_changes: Cell<bool>,
         pub(crate) empty: Cell<bool>,
         pub(crate) touch_drawing: Cell<bool>,
@@ -204,6 +206,7 @@ mod imp {
                 output_file_expect_write_gen: Cell::new(0),
                 save_in_progress: Cell::new(false),
                 pdf_sync_in_progress: Cell::new(false),
+                pdf_sync_pending: Cell::new(false),
                 unsaved_changes: Cell::new(false),
                 empty: Cell::new(true),
                 touch_drawing: Cell::new(false),
@@ -1301,6 +1304,19 @@ impl RnCanvas {
             );
         };
 
+        /// Only a definite NotFound means the file was really removed. Permission
+        /// errors or a broken symlink must not make us drop the open document.
+        fn file_still_exists(path: &Path) -> bool {
+            match std::fs::metadata(path) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    warn!("Cannot check watched file '{}': {error}", path.display());
+                    true
+                }
+            }
+        }
+
         let event_handler = move |appwindow: &RnAppWindow,
                                   canvas: &RnCanvas,
                                   event: notify_debouncer_full::DebouncedEvent,
@@ -1357,6 +1373,12 @@ impl RnCanvas {
                         // explain here in detail unfortunately). See https://github.com/flxzt/rnote/pull/1678 for more info.
                         return;
                     }
+                    // An atomic save can emit rename events after the save
+                    // completed (the debouncer waits up to a second). Only treat
+                    // it as an external move when the file is really gone.
+                    if file_still_exists(file_path) {
+                        return;
+                    }
                     canvas.set_unsaved_changes(true);
                     canvas.set_output_file(None);
                     appwindow.overlays().dispatch_toast_text(
@@ -1374,6 +1396,11 @@ impl RnCanvas {
                     if canvas.output_file_expect_write() {
                         // Atomic save operations replace the file by temporarily removing or overwriting
                         // the original file's data/metadata, generating a Remove event. We should ignore these.
+                        return;
+                    }
+                    // Ignore late Remove events from an atomic save: the file
+                    // was replaced a moment later, so it still exists.
+                    if file_still_exists(file_path) {
                         return;
                     }
                     canvas.set_unsaved_changes(true);

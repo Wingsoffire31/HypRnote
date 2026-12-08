@@ -14,9 +14,24 @@ use rnote_engine::strokes::Stroke;
 use rnote_engine::strokes::resize::ImageSizeOption;
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::ops::Range;
+use std::sync::Mutex;
 use std::path::{Path, PathBuf};
 use tracing::{debug, error};
+
+/// Serializes read-modify-write of the folder map inside this process.
+static PDF_FOLDERS_LOCK: Mutex<()> = Mutex::new(());
+
+fn atomic_write_json(path: &Path, json: &str) -> std::io::Result<()> {
+    let temporary = path.with_extension(format!("tmp.{}", std::process::id()));
+    {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+    }
+    fs::rename(&temporary, path)
+}
 
 fn pdf_export_folders_path() -> PathBuf {
     glib::user_config_dir()
@@ -35,7 +50,15 @@ fn read_pdf_export_folders_map() -> HashMap<String, String> {
     let Ok(data) = fs::read_to_string(&path) else {
         return HashMap::new();
     };
-    serde_json::from_str(&data).unwrap_or_default()
+    match serde_json::from_str(&data) {
+        Ok(map) => map,
+        Err(e) => {
+            error!("PDF folder map is damaged ({e}), backing it up: {}", path.display());
+            let backup = path.with_extension("json.bak");
+            let _ = fs::rename(&path, &backup);
+            HashMap::new()
+        }
+    }
 }
 
 pub(crate) fn load_doc_pdf_export_dir(doc_file: &gio::File) -> Option<gio::File> {
@@ -52,6 +75,7 @@ pub(crate) fn save_doc_pdf_export_dir(doc_file: &gio::File, dir: Option<&gio::Fi
     let Some(key) = canonical_doc_key(doc_file) else {
         return;
     };
+    let _guard = PDF_FOLDERS_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut map = read_pdf_export_folders_map();
     match dir.and_then(|d| d.path()) {
         Some(dir_path) => {
@@ -72,7 +96,7 @@ pub(crate) fn save_doc_pdf_export_dir(doc_file: &gio::File, dir: Option<&gio::Fi
     }
     match serde_json::to_string_pretty(&map) {
         Ok(json) => {
-            if let Err(e) = fs::write(&store_path, json) {
+            if let Err(e) = atomic_write_json(&store_path, &json) {
                 error!("Failed to save PDF export folders map: {e:?}");
             }
         }
@@ -460,7 +484,7 @@ impl RnCanvas {
             // Clear `output_file_expect_write` after a short grace window so future external changes are detected,
             // guarded by `output_file_expect_write_gen` so a newer save isn't cleared prematurely.
             let canvas_weak = self.downgrade();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
+            glib::timeout_add_local_once(std::time::Duration::from_millis(2000), move || {
                 if let Some(canvas) = canvas_weak.upgrade()
                     && canvas.imp().output_file_expect_write_gen.get() == expected_write_gen
                 {
@@ -492,21 +516,31 @@ impl RnCanvas {
     /// Re-exports the document as PDF into its assigned folder when saving.
     pub(crate) async fn sync_assigned_pdf(&self, pdf_dir: &gio::File) {
         if self.imp().pdf_sync_in_progress.get() {
+            // Coalesce saves that arrive during a running export.
+            self.imp().pdf_sync_pending.set(true);
             return;
         }
         if pdf_dir.path().is_none_or(|p| !p.is_dir()) {
             return;
         }
-        struct ResetGuard(glib::WeakRef<RnCanvas>);
+        struct ResetGuard(glib::WeakRef<RnCanvas>, gio::File);
         impl Drop for ResetGuard {
             fn drop(&mut self) {
-                if let Some(canvas) = self.0.upgrade() {
-                    canvas.imp().pdf_sync_in_progress.set(false);
+                let Some(canvas) = self.0.upgrade() else {
+                    return;
+                };
+                canvas.imp().pdf_sync_in_progress.set(false);
+                if canvas.imp().pdf_sync_pending.replace(false) {
+                    let dir = self.1.clone();
+                    glib::spawn_future_local(async move {
+                        canvas.sync_assigned_pdf(&dir).await;
+                    });
                 }
             }
         }
         self.imp().pdf_sync_in_progress.set(true);
-        let _guard = ResetGuard(self.downgrade());
+        self.imp().pdf_sync_pending.set(false);
+        let _guard = ResetGuard(self.downgrade(), pdf_dir.clone());
 
         let mut doc_export_prefs = self
             .root()
@@ -516,8 +550,9 @@ impl RnCanvas {
         doc_export_prefs.export_format = DocExportFormat::Pdf;
 
         let file_title = self.doc_title_display();
-        let safe_stem = file_title.replace(['/', '\\'], "_");
-        let pdf_file = pdf_dir.child(format!("{safe_stem}.pdf"));
+        let safe_stem = crate::utils::sanitize_file_stem(&file_title);
+        let file_name = format!("{safe_stem}.pdf");
+        let pdf_file = pdf_dir.child(file_name);
 
         if let Err(e) = self
             .export_doc(&pdf_file, file_title, Some(doc_export_prefs))

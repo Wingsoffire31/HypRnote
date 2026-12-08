@@ -9,8 +9,8 @@ pub(crate) use colorsetter::RnColorSetter;
 // Imports
 use crate::RnAppWindow;
 use gtk4::{
-    Button, ColorDialog, CompositeTemplate, Label, ScrolledWindow, ToggleButton, Widget, gdk, glib,
-    glib::clone, prelude::*, subclass::prelude::*,
+    Button, ColorDialog, CompositeTemplate, Label, ScrolledWindow, ToggleButton, Widget, gdk, gio,
+    glib, glib::clone, prelude::*, subclass::prelude::*,
 };
 use once_cell::sync::Lazy;
 use rnote_compose::{Color, color};
@@ -35,6 +35,8 @@ mod imp {
         pub(crate) stroke_color: RefCell<gdk::RGBA>,
         pub(crate) fill_color: RefCell<gdk::RGBA>,
         pub(crate) color_dialog: glib::WeakRef<ColorDialog>,
+        /// Guard against programmatic setter changes cascading into toggled handlers.
+        pub(crate) refreshing: std::cell::Cell<bool>,
 
         #[template_child]
         pub(crate) active_colors_box: TemplateChild<gtk4::Box>,
@@ -53,6 +55,8 @@ mod imp {
         #[template_child]
         pub(crate) expand_rows_button: TemplateChild<ToggleButton>,
         #[template_child]
+        pub(crate) keep_rows_button: TemplateChild<ToggleButton>,
+        #[template_child]
         pub(crate) active_color_label: TemplateChild<Label>,
     }
 
@@ -64,6 +68,7 @@ mod imp {
                 )),
                 fill_color: RefCell::new(gdk::RGBA::from_compose_color(*super::FILL_COLOR_DEFAULT)),
                 color_dialog: glib::WeakRef::new(),
+                refreshing: std::cell::Cell::new(false),
 
                 active_colors_box: TemplateChild::default(),
                 stroke_color_pad: TemplateChild::default(),
@@ -74,6 +79,7 @@ mod imp {
                 setter_rows_box: TemplateChild::default(),
                 colordialog_button: TemplateChild::default(),
                 expand_rows_button: TemplateChild::default(),
+                keep_rows_button: TemplateChild::default(),
                 active_color_label: TemplateChild::default(),
             }
         }
@@ -105,25 +111,21 @@ mod imp {
                 #[weak(rename_to=colorpicker)]
                 obj,
                 move |btn| {
-                    let scroller = colorpicker.imp().setter_scroller.get();
-                    if btn.is_active() {
-                        scroller.set_vscrollbar_policy(gtk4::PolicyType::Never);
-                        scroller.set_propagate_natural_height(true);
-                        scroller.set_max_content_height(74);
-                        scroller.set_min_content_height(74);
-                        scroller.set_height_request(74);
-                        btn.set_icon_name("pan-up-symbolic");
-                    } else {
-                        scroller.set_min_content_height(34);
-                        scroller.set_max_content_height(34);
-                        scroller.set_propagate_natural_height(false);
-                        scroller.set_vscrollbar_policy(gtk4::PolicyType::Automatic);
-                        scroller.set_height_request(34);
-                        btn.set_icon_name("pan-down-symbolic");
-                    }
-                    scroller.queue_resize();
+                    colorpicker.imp().set_rows_expanded(btn.is_active());
                 }
             ));
+
+            let settings = gio::Settings::new(crate::config::APP_ID);
+            if settings
+                .settings_schema()
+                .is_some_and(|schema| schema.has_key("colorpicker-keep-rows"))
+            {
+                let keep_button = self.keep_rows_button.get();
+                keep_button.set_active(settings.boolean("colorpicker-keep-rows"));
+                keep_button.connect_active_notify(move |button| {
+                    let _ = settings.set_boolean("colorpicker-keep-rows", button.is_active());
+                });
+            }
 
             self.stroke_color_pad
                 .bind_property("color", &*obj, "stroke-color")
@@ -209,6 +211,27 @@ mod imp {
     impl WidgetImpl for RnColorPicker {}
 
     impl RnColorPicker {
+        fn set_rows_expanded(&self, expanded: bool) {
+            let scroller = self.setter_scroller.get();
+            if expanded {
+                scroller.set_vscrollbar_policy(gtk4::PolicyType::Never);
+                scroller.set_propagate_natural_height(true);
+                scroller.set_max_content_height(74);
+                scroller.set_min_content_height(74);
+                scroller.set_height_request(74);
+                self.expand_rows_button.set_icon_name("pan-up-symbolic");
+            } else {
+                scroller.set_min_content_height(34);
+                scroller.set_max_content_height(34);
+                scroller.set_propagate_natural_height(false);
+                scroller.set_vscrollbar_policy(gtk4::PolicyType::Automatic);
+                scroller.set_height_request(34);
+                self.expand_rows_button.set_icon_name("pan-down-symbolic");
+            }
+            self.keep_rows_button.set_visible(expanded);
+            scroller.queue_resize();
+        }
+
         fn setup_setters(&self) {
             let obj = self.obj();
             let rows_box = self.setter_rows_box.get();
@@ -232,7 +255,7 @@ mod imp {
                     #[weak(rename_to=colorpicker)]
                     obj,
                     move |setter| {
-                        if !setter.is_active() {
+                        if !setter.is_active() || colorpicker.imp().refreshing.get() {
                             return;
                         }
 
@@ -246,6 +269,15 @@ mod imp {
 
                         // Must come after setting the other setters inactive
                         colorpicker.set_color_active_pad(setter.color());
+
+                        // Without the pin button, picking a colour folds the
+                        // second row away again.
+                        let imp = colorpicker.imp();
+                        if !imp.keep_rows_button.is_active()
+                            && imp.expand_rows_button.is_active()
+                        {
+                            imp.expand_rows_button.set_active(false);
+                        }
                     }
                 ));
             }
@@ -414,8 +446,11 @@ impl RnColorPicker {
     }
 
     pub(crate) fn deselect_setters(&self) {
-        for setter in self.imp().setters.borrow().iter() {
+        let imp = self.imp();
+        imp.refreshing.set(true);
+        for setter in imp.setters.borrow().iter() {
             setter.set_active(false);
         }
+        imp.refreshing.set(false);
     }
 }

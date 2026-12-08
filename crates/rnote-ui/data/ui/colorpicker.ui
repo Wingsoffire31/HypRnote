@@ -70,13 +70,30 @@
           </object>
         </child>
         <child>
-          <object class="GtkToggleButton" id="expand_rows_button">
-            <property name="valign">center</property>
-            <property name="icon-name">pan-down-symbolic</property>
-            <property name="tooltip-text" translatable="yes">Show Multiple Color Bars</property>
-            <style>
-              <class name="flat" />
-            </style>
+          <object class="GtkBox">
+            <property name="orientation">vertical</property>
+            <property name="spacing">3</property>
+            <child>
+              <object class="GtkToggleButton" id="expand_rows_button">
+                <property name="valign">center</property>
+                <property name="icon-name">pan-down-symbolic</property>
+                <property name="tooltip-text" translatable="yes">Show Multiple Color Bars</property>
+                <style>
+                  <class name="flat" />
+                </style>
+              </object>
+            </child>
+            <child>
+              <object class="GtkToggleButton" id="keep_rows_button">
+                <property name="visible">false</property>
+                <property name="valign">center</property>
+                <property name="icon-name">view-pin-symbolic</property>
+                <property name="tooltip-text" translatable="yes">Keep Color Bars Visible</property>
+                <style>
+                  <class name="flat" />
+                </style>
+              </object>
+            </child>
           </object>
         </child>
       </object>
