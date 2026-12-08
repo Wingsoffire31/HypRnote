@@ -263,20 +263,24 @@ fn tools_schema() -> Value {
         },
         {
             "name": "rnote_add_html_graphic",
-            "description": "Render an HTML + CSS + JavaScript graphic (e.g. inline SVG diagram, Canvas2D chart, styled card) onto an open Rnote canvas tab or a closed .rnote file.",
+            "description": "Render an HTML + CSS + JavaScript graphic (e.g. inline SVG diagram, Canvas2D chart, styled card) onto an open Rnote canvas tab or a closed .rnote file. Prefer passing html_file_path (a local .html file) for long/multi-line HTML.",
             "inputSchema": {
                 "type": "object",
-                "required": ["html", "x", "y"],
+                "required": ["x", "y"],
                 "properties": {
                     "file_path": { "type": "string" },
                     "tab_index": { "type": "integer" },
-                    "html": { "type": "string", "description": "HTML or inline <svg> markup." },
+                    "html": { "type": "string", "description": "HTML or inline <svg> markup (optional if html_file_path is set)." },
+                    "html_file_path": { "type": "string", "description": "Path to a local .html file to load instead of inline html (avoids JSON escaping issues)." },
                     "css": { "type": "string", "description": "Optional CSS styles." },
                     "js": { "type": "string", "description": "Optional JavaScript (executed via headless Chromium when available)." },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
                     "width": { "type": "number", "default": 480 },
-                    "height": { "type": "number", "default": 320 }
+                    "height": { "type": "number", "default": 320 },
+                    "animated": { "type": "boolean" },
+                    "fps": { "type": "integer" },
+                    "duration_ms": { "type": "integer" }
                 }
             }
         },
@@ -443,6 +447,7 @@ fn tools_schema() -> Value {
                     "tab_index": { "type": "integer" },
                     "stroke_id": { "type": "integer" },
                     "html": { "type": "string" },
+                    "html_file_path": { "type": "string", "description": "Path to a local .html file to load instead of inline html." },
                     "css": { "type": "string" },
                     "js": { "type": "string" },
                     "width": { "type": "number" },
@@ -603,7 +608,9 @@ async fn call_tool(name: &str, args: Value) -> anyhow::Result<Vec<Value>> {
             Ok(vec![
                 json!({
                     "type": "text",
-                    "text": format!("Rendered page_index {page_index} at scale {scale}.")
+                    "text": format!(
+                        "Rendered page_index {page_index} at scale {scale}. The PNG image is attached. If your client saves it as MEDIA:<path> instead of passing native vision, call your vision tool (e.g. vision_analyze) on that path to read handwriting."
+                    )
                 }),
                 json!({
                     "type": "image",
@@ -655,7 +662,12 @@ async fn call_tool(name: &str, args: Value) -> anyhow::Result<Vec<Value>> {
             execute_mutation(&args, McpMutation::DeleteStrokes { stroke_ids }).await
         }
         "rnote_add_html_graphic" => {
-            let html = req_str(&args, "html")?;
+            let html = if let Some(p) = args.get("html_file_path").and_then(Value::as_str) {
+                std::fs::read_to_string(p)
+                    .map_err(|e| anyhow::anyhow!("Failed to read html_file_path '{p}': {e}"))?
+            } else {
+                req_str(&args, "html")?
+            };
             let css = args
                 .get("css")
                 .and_then(Value::as_str)
@@ -778,9 +790,18 @@ async fn call_tool(name: &str, args: Value) -> anyhow::Result<Vec<Value>> {
                 .get("stroke_id")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| anyhow::anyhow!("Missing 'stroke_id' parameter"))?;
+            let html = if let Some(p) = args.get("html_file_path").and_then(Value::as_str) {
+                Some(
+                    std::fs::read_to_string(p).map_err(|e| {
+                        anyhow::anyhow!("Failed to read html_file_path '{p}': {e}")
+                    })?,
+                )
+            } else {
+                args.get("html").and_then(Value::as_str).map(ToOwned::to_owned)
+            };
             let mutation = McpMutation::UpdateHtmlGraphic {
                 stroke_id,
-                html: args.get("html").and_then(Value::as_str).map(ToOwned::to_owned),
+                html,
                 css: args.get("css").and_then(Value::as_str).map(ToOwned::to_owned),
                 js: args.get("js").and_then(Value::as_str).map(ToOwned::to_owned),
                 width: args.get("width").and_then(Value::as_f64),
