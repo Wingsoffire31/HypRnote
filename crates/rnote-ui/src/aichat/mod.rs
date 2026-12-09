@@ -35,7 +35,7 @@ const DEFAULT_MODELS: &[&str] = &[
     "mistralai/mistral-small-3.1-24b-instruct:free",
 ];
 
-const MAX_TOOL_ROUNDS: usize = 20;
+const MAX_TOOL_ROUNDS: usize = 10;
 const MAX_OPENROUTER_PAYLOAD_BYTES: usize = 7_500_000;
 const MAX_TOOL_RESULT_TRIM_CHARS: usize = 120_000;
 const MAX_HTTP_RETRIES: usize = 3;
@@ -45,7 +45,7 @@ const MAX_CONTEXT_JSON_CHARS: usize = 16_000;
 const MAX_HISTORY_MESSAGES: usize = 12;
 const MAX_HISTORY_STRING_CHARS: usize = 4_000;
 /// Vision models bill images by resolution; handwriting stays legible at this size.
-const MAX_PAGE_IMAGE_DIM: u32 = 1024;
+const MAX_PAGE_IMAGE_DIM: u32 = 1600;
 
 /// Recursively caps arrays and strings in a JSON value.
 fn trim_json_value(value: &mut serde_json::Value, max_items: usize, max_string: usize) {
@@ -687,19 +687,23 @@ fn send_chat_completion_http(
     api_key: &str,
     model: &str,
     messages: &[serde_json::Value],
-    tools: &serde_json::Value,
+    tools: Option<&serde_json::Value>,
     cancel_flag: &AtomicBool,
 ) -> Result<ChatCompletionResponse, ChatRequestError> {
     if cancel_flag.load(Ordering::Relaxed) {
         return Err(ChatRequestError::Cancelled);
     }
 
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "model": model,
         "messages": messages,
-        "tools": tools,
-        "tool_choice": "auto",
     });
+    if let Some(tools) = tools
+        && let Some(map) = payload.as_object_mut()
+    {
+        map.insert("tools".to_string(), tools.clone());
+        map.insert("tool_choice".to_string(), serde_json::json!("auto"));
+    }
     let payload_bytes = serde_json::to_vec(&payload)
         .map_err(|e| ChatRequestError::NonRetryable(e.to_string()))?;
 
@@ -712,13 +716,14 @@ fn send_chat_completion_http(
     post_openrouter_chat_http(api_key, &payload_bytes, "180", cancel_flag)
 }
 
-/// Rough capability check: OCR requires a vision-capable model.
+/// Rough capability check: page image inspection requires a vision-capable model.
 fn is_vision_model(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
     [
         "vl",
         "vision",
         "gemini",
+        "gemma-3",
         "gpt-4o",
         "claude",
         "pixtral",
@@ -727,66 +732,6 @@ fn is_vision_model(model: &str) -> bool {
     ]
     .iter()
     .any(|marker| model.contains(marker))
-}
-
-/// Sends a rendered page to a vision-capable model and returns the transcript.
-fn send_ocr_http(
-    api_key: &str,
-    model: &str,
-    page_b64: &str,
-    language: &str,
-    cancel_flag: &AtomicBool,
-) -> Result<String, ChatRequestError> {
-    let payload = serde_json::json!({
-        "model": model,
-        "messages": [{
-            "role": "user",
-            "content": [
-                {
-                    "type": "text",
-                    "text": format!(
-                        "Transcribe ALL text on this notebook page verbatim, including handwriting. Preserve the original line structure and reading order. Language hint: {language}. Output only the transcription, without explanations or markdown fences."
-                    )
-                },
-                {
-                    "type": "image_url",
-                    "image_url": { "url": format!("data:image/png;base64,{page_b64}") }
-                }
-            ]
-        }],
-        "max_tokens": 2048,
-    });
-    let payload_bytes = serde_json::to_vec(&payload)
-        .map_err(|e| ChatRequestError::NonRetryable(e.to_string()))?;
-
-    let mut attempt = 0usize;
-    loop {
-        match post_openrouter_chat_http(api_key, &payload_bytes, "120", cancel_flag) {
-            Ok(reply) => {
-                return reply.content.ok_or_else(|| {
-                    ChatRequestError::NonRetryable("OCR returned no text".to_string())
-                });
-            }
-            Err(ChatRequestError::Retryable(msg)) if attempt < MAX_HTTP_RETRIES => {
-                attempt += 1;
-                let wait_ms = RETRY_BASE_DELAY_MS * (attempt as u64);
-                let mut waited = 0u64;
-                while waited < wait_ms {
-                    if cancel_flag.load(Ordering::Relaxed) {
-                        return Err(ChatRequestError::Cancelled);
-                    }
-                    let step = (wait_ms - waited).min(120);
-                    std::thread::sleep(Duration::from_millis(step));
-                    waited += step;
-                }
-                if cancel_flag.load(Ordering::Relaxed) {
-                    return Err(ChatRequestError::Cancelled);
-                }
-                debug!("Retrying OCR request after transient error: {msg}");
-            }
-            Err(err) => return Err(err),
-        }
-    }
 }
 
 mod imp {
@@ -1373,12 +1318,16 @@ impl RnAiChatPanel {
         let generation = imp.generation.get();
         let panel_weak = self.downgrade();
         glib::spawn_future_local(async move {
-            const BASE_SYS_PROMPT: &str = "You are HyprNote's built-in AI assistant, specialized in 4 core tasks:\n1. **Summarizing (Zusammenfassen):** Give clear, structured summaries (key points, formulas, definitions) of the requested page(s) or topic.\n2. **HTML Animations (HTML-Animationen):** Create interactive/animated diagrams and visualizations with `rnote_add_html_graphic` / `rnote_update_html_graphic` (`animated: true`, clean CSS/JS, high contrast, explicit `width`/`height` placed in free space without overlapping existing strokes).\n3. **Handwriting Recognition (Handschrifterkennung):** Read handwritten pages accurately. Use `rnote_render_page` (`page_index` is 0-based = `current_page - 1`) for vision models, or `rnote_ocr_page` for text-only models. Avoid calling `rnote_read_page` on handwriting-heavy pages unless you specifically need to edit raw HTML.\n4. **Study Tips (Tipps):** Provide concise, practical learning tips, corrections, and exam hints when helpful.\n\nEfficiency rules:\n- Answer directly if the provided context (`current_page`, `total_pages`, `nearby_pages`) already has what you need.\n- Inspect only the specific page(s) required (`rnote_list_pages` / `rnote_grep_pages` for text, `rnote_render_page` or `rnote_ocr_page` for handwriting) rather than dumping the entire notebook. You can batch multiple `rnote_render_page` calls (2–3 pages at a time) in one turn so you don't burn tool rounds.\n- Reply in the user's language (German if the user writes German).";
+            const BASE_SYS_PROMPT: &str = "You are HypRnote's built-in AI assistant, specialized in 4 core tasks:\n1. **Summarizing (Zusammenfassen):** Give clear, structured summaries (key points, formulas, definitions) of the requested page(s) or topic — across PDFs, typed text, diagrams, and handwriting.\n2. **HTML Animations (HTML-Animationen):** Create interactive/animated diagrams and visualizations with `rnote_add_html_graphic` / `rnote_update_html_graphic` (`animated: true`, clean CSS/JS, high contrast, explicit `width`/`height` placed in free space without overlapping existing strokes).\n3. **Handwriting & Visual Page Reading (Handschrift, PDFs & Schaubilder):** Use `rnote_render_page` (`page_index` is 0-based = `current_page - 1`) to visually read handwriting, imported PDFs, diagrams, and charts directly. NEVER call `rnote_read_page` or `rnote_grep_pages` to read handwriting, imported PDFs, or diagrams (they only contain raw SVG paths/base64). Use `bitmap_scalefactor: 1.0` by default (or `1.5` when handwriting is small or hard to read), batch 2–3 `rnote_render_page` calls in one turn, and write the summary as soon as the rendered page images arrive. NEVER guess, invent, or hallucinate unreadable handwriting or text — if something is illegible, say so clearly or re-render at `1.5`.\n4. **Study Tips (Tipps):** Provide concise, practical learning tips, corrections, and exam hints when helpful.\n\nEfficiency rules:\n- Answer directly if the provided context (`current_page`, `total_pages`, `nearby_pages`) already has what you need.\n- Never repeat the same read tool call with identical arguments.\n- Reply in the user's language (German if the user writes German).";
             let tools = rnote_engine::mcp::openai_tools_schema();
             let first_round_sys_prompt = context_json.as_ref().map(|ctx| {
                 format!("{BASE_SYS_PROMPT}\n\nCurrent active note state (JSON):\n{ctx}")
             });
+            let mut seen_read_calls: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
             for _round in 0..MAX_TOOL_ROUNDS {
+                let is_final_round = _round == MAX_TOOL_ROUNDS - 1;
+                let is_near_limit = _round == MAX_TOOL_ROUNDS - 3;
                 let Some(panel) = panel_weak.upgrade() else {
                     return;
                 };
@@ -1441,7 +1390,22 @@ impl RnAiChatPanel {
 
                     let api_key = cfg.api_key.clone();
                     let model = cfg.model.clone();
-                    let tools_clone = tools.clone();
+                    let tools_clone = if is_final_round {
+                        None
+                    } else {
+                        Some(tools.clone())
+                    };
+                    if is_final_round {
+                        msgs.push(serde_json::json!({
+                            "role": "user",
+                            "content": "SYSTEM NOTICE: Tool limit reached. Stop calling tools and write your final, structured answer for the user now based on everything you have already inspected."
+                        }));
+                    } else if is_near_limit {
+                        msgs.push(serde_json::json!({
+                            "role": "user",
+                            "content": "SYSTEM NOTICE: You are nearing the tool limit. Avoid extra lookups and write your answer for the user as soon as possible."
+                        }));
+                    }
                     let cancel_clone = cancel_flag.clone();
 
                     let attempt_res = blocking::unblock(move || {
@@ -1449,7 +1413,7 @@ impl RnAiChatPanel {
                             &api_key,
                             &model,
                             &msgs,
-                            &tools_clone,
+                            tools_clone.as_ref(),
                             &cancel_clone,
                         )
                     })
@@ -1568,6 +1532,28 @@ impl RnAiChatPanel {
                         let mut rendered_page_images: Vec<(usize, f64, String)> = Vec::new();
                         for tc in reply.tool_calls {
                             let raw_args = tc.function.arguments.trim();
+                            let is_read_tool = matches!(
+                                tc.function.name.as_str(),
+                                "rnote_list_pages"
+                                    | "rnote_read_page"
+                                    | "rnote_grep_pages"
+                                    | "rnote_render_page"
+                                    | "rnote_inspect"
+                            );
+                            if is_read_tool
+                                && !seen_read_calls
+                                    .insert((tc.function.name.clone(), raw_args.to_string()))
+                            {
+                                panel.imp().history.borrow_mut().push(serde_json::json!({
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "content": serde_json::json!({
+                                        "notice": "Already called with the same arguments earlier in this turn. Reuse the previous result and answer the user."
+                                    }).to_string(),
+                                }));
+                                continue;
+                            }
+
                             let parsed_args: Result<serde_json::Value, _> = if raw_args.is_empty() {
                                 Ok(serde_json::json!({}))
                             } else {
@@ -1936,107 +1922,10 @@ impl RnAiChatPanel {
                                         ))
                                     }
                                 }
-                                Ok(args) if tc.function.name == "rnote_ocr_page" => {
-                                    if let Some(page_index) =
-                                        args.get("page_index").and_then(|v| v.as_u64())
-                                    {
-                                    let page_idx = page_index as usize;
-                                    let scale = args
-                                        .get("bitmap_scalefactor")
-                                        .and_then(|v| v.as_f64())
-                                        .unwrap_or(1.0)
-                                        .clamp(0.5, 2.0);
-                                    let language = args
-                                        .get("language")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("de")
-                                        .to_string();
-
-                                    let png_res = match canvas_weak.upgrade() {
-                                        Some(canvas) => match canvas.try_engine_ref() {
-                                            Ok(engine) => {
-                                                Ok(engine.export_doc_page_png(page_idx, scale))
-                                            }
-                                            Err(_) => Err(anyhow::anyhow!("Canvas engine is currently busy")),
-                                        },
-                                        None => Err(anyhow::anyhow!("Target canvas tab was closed")),
-                                    };
-                                    match png_res {
-                                        Ok(rx) => match rx.await {
-                                            Ok(Ok(bytes)) => {
-                                                use base64::Engine as _;
-                                                match compact_page_image_with_max(bytes, 1600, true) {
-                                                    Some(compact) => {
-                                                        let b64 = base64::engine::general_purpose::STANDARD
-                                                            .encode(compact);
-                                                        let api_key = cfg.api_key.clone();
-                                                        // Fall back to a known vision model so
-                                                        // OCR still works with a text-only chat model.
-                                                        let model = if is_vision_model(&cfg.model) {
-                                                            cfg.model.clone()
-                                                        } else {
-                                                            DEFAULT_MODELS[0].to_string()
-                                                        };
-                                                        let cancel_ocr = cancel_flag.clone();
-                                                        match blocking::unblock(move || {
-                                                            send_ocr_http(
-                                                                &api_key,
-                                                                &model,
-                                                                &b64,
-                                                                &language,
-                                                                &cancel_ocr,
-                                                            )
-                                                        })
-                                                        .await
-                                                        {
-                                                            Ok(text) => {
-                                                                if panel_weak
-                                                                    .upgrade()
-                                                                    .is_none_or(|panel| {
-                                                                        panel.imp().generation.get()
-                                                                            != generation
-                                                                    })
-                                                                {
-                                                                    return;
-                                                                }
-                                                                Ok((
-                                                                    serde_json::json!({
-                                                                        "page_index": page_idx,
-                                                                        "text": text
-                                                                    }),
-                                                                    rnote_engine::WidgetFlags::default(),
-                                                                ))
-                                                            }
-                                                            Err(ChatRequestError::Cancelled) => {
-                                                                return;
-                                                            }
-                                                            Err(ChatRequestError::Retryable(m))
-                                                            | Err(ChatRequestError::NonRetryable(m)) => {
-                                                                Err(anyhow::anyhow!("{m}"))
-                                                            }
-                                                            Err(ChatRequestError::PayloadTooLarge {
-                                                                bytes,
-                                                            }) => Err(anyhow::anyhow!(
-                                                                "OCR payload too large ({bytes} bytes)"
-                                                            )),
-                                                        }
-                                                    }
-                                                    None => Err(anyhow::anyhow!("Failed to prepare page image for OCR")),
-                                                }
-                                            }
-                                            Ok(Err(e)) => Err(e),
-                                            Err(e) => Err(anyhow::anyhow!("OCR render channel failed: {e}")),
-                                        },
-                                        Err(e) => Err(e),
-                                    }
-                                    } else {
-                                        Err(anyhow::anyhow!("Missing 'page_index' for rnote_ocr_page"))
-                                    }
-                                }
                                 Ok(args) if tc.function.name == "rnote_render_page" => {
                                     if !is_vision_model(&cfg.model) {
                                         Err(anyhow::anyhow!(
-                                            "Selected model '{}' is text-only and cannot view PNG images. Use `rnote_ocr_page` instead.",
+                                            "Selected model '{}' is text-only and cannot view rendered pages. Switch to a vision-capable model (e.g. google/gemini-2.5-flash, anthropic/claude-sonnet-4, openai/gpt-4o, or qwen/qwen2.5-vl-72b-instruct:free).",
                                             cfg.model
                                         ))
                                     } else if let Some(page_index) =
@@ -2047,7 +1936,7 @@ impl RnAiChatPanel {
                                             .get("bitmap_scalefactor")
                                             .or_else(|| args.get("scale"))
                                             .and_then(|v| v.as_f64())
-                                            .unwrap_or(0.5)
+                                            .unwrap_or(1.0)
                                             .clamp(0.1, 3.0);
                                         let rx_res = match canvas_weak.upgrade() {
                                             Some(canvas) => match canvas.try_engine_ref() {
@@ -2422,6 +2311,7 @@ mod tests {
     fn detects_vision_models() {
         assert!(super::is_vision_model("nvidia/nemotron-3.5-super-vl:free"));
         assert!(super::is_vision_model("google/gemini-2.5-flash"));
+        assert!(super::is_vision_model("google/gemma-3-27b-it:free"));
         assert!(!super::is_vision_model("deepseek/deepseek-chat"));
     }
 }

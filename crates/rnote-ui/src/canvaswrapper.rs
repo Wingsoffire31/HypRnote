@@ -394,7 +394,11 @@ mod imp {
                             // Controlled panning instead of the ScrolledWindow's
                             // page-sized, kinetic jumps.
                             let canvas = canvaswrapper.canvas();
-                            let step = dy.clamp(-4.0, 4.0) * 24.0;
+                            let step = match controller.unit() {
+                                gdk::ScrollUnit::Wheel => dy.clamp(-4.0, 4.0) * 125.0,
+                                gdk::ScrollUnit::Surface => dy.clamp(-40.0, 40.0) * 0.85,
+                                _ => dy.clamp(-4.0, 4.0) * 48.0,
+                            };
                             let offset = canvas.engine_ref().camera.offset();
                             let new_offset = Vector2::new(offset.x, offset.y + step);
                             let widget_flags =
