@@ -396,7 +396,7 @@ mod imp {
                             let canvas = canvaswrapper.canvas();
                             let step = match controller.unit() {
                                 gdk::ScrollUnit::Wheel => dy.clamp(-4.0, 4.0) * 125.0,
-                                gdk::ScrollUnit::Surface => dy.clamp(-40.0, 40.0) * 0.85,
+                                gdk::ScrollUnit::Surface => dy.clamp(-60.0, 60.0) * 1.45,
                                 _ => dy.clamp(-4.0, 4.0) * 48.0,
                             };
                             let offset = canvas.engine_ref().camera.offset();
