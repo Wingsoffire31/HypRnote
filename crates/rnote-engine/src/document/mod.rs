@@ -29,6 +29,16 @@ pub struct PageBookmark {
     pub color: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisionPageIndex {
+    pub page: usize,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<crate::engine::import::ExtractedWord>,
+    #[serde(default)]
+    pub content_hash: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename = "document")]
 pub struct Document {
@@ -44,6 +54,12 @@ pub struct Document {
     pub height: f64,
     #[serde(default, rename = "bookmarks")]
     pub bookmarks: Vec<PageBookmark>,
+    #[serde(
+        default,
+        rename = "vision_search_index",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub vision_search_index: Vec<VisionPageIndex>,
 }
 
 impl Default for Document {
@@ -55,6 +71,7 @@ impl Default for Document {
             width: Format::default().width(),
             height: Format::default().height(),
             bookmarks: Vec::new(),
+            vision_search_index: Vec::new(),
         }
     }
 }

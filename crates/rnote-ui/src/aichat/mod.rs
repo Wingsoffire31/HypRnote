@@ -743,7 +743,7 @@ pub(crate) fn prepare_selection_image(png_bytes: Vec<u8>) -> Option<(String, Vec
 }
 
 /// Rough capability check: page image inspection requires a vision-capable model.
-fn is_vision_model(model: &str) -> bool {
+pub(crate) fn is_vision_model(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
     [
         "vl",
@@ -758,6 +758,172 @@ fn is_vision_model(model: &str) -> bool {
     ]
     .iter()
     .any(|marker| model.contains(marker))
+}
+
+fn push_line_words(
+    line_text: &str,
+    y: f32,
+    x0: f32,
+    x1: f32,
+    out_words: &mut Vec<rnote_engine::engine::import::ExtractedWord>,
+) {
+    let tokens: Vec<&str> = line_text.split_whitespace().collect();
+    if tokens.is_empty() {
+        return;
+    }
+    let y = if y.is_finite() { y.clamp(0.02, 0.96) } else { 0.5 };
+    let x0 = if x0.is_finite() { x0.clamp(0.0, 0.92) } else { 0.06 };
+    let x1 = if x1.is_finite() {
+        x1.clamp((x0 + 0.04).min(1.0), 1.0)
+    } else {
+        0.94
+    };
+    let span_x = (x1 - x0).max(0.04);
+    let wy0 = (y - 0.015).clamp(0.0, 0.98);
+    let wy1 = (y + 0.022).clamp((wy0 + 0.008).min(1.0), 1.0);
+
+    let total_units: usize = tokens
+        .iter()
+        .map(|w| w.chars().count().max(1) + 1)
+        .sum::<usize>()
+        .saturating_sub(1)
+        .max(1);
+    let mut cursor = 0usize;
+    for tok in tokens {
+        let len = tok.chars().count().max(1);
+        let wx0 = x0 + (cursor as f32 / total_units as f32) * span_x;
+        let wx1 = x0 + (((cursor + len) as f32 / total_units as f32) * span_x);
+        out_words.push(rnote_engine::engine::import::ExtractedWord {
+            text: tok.to_string(),
+            norm_bounds: [wx0.clamp(0.0, 1.0), wy0, wx1.clamp(wx0, 1.0), wy1],
+        });
+        cursor += len + 1;
+    }
+}
+
+pub(crate) fn parse_vision_index_response(
+    raw: &str,
+) -> (String, Vec<rnote_engine::engine::import::ExtractedWord>) {
+    let mut cleaned = raw.trim();
+    if let Some(fence_start) = cleaned.find("```") {
+        let after_fence = &cleaned[fence_start + 3..];
+        let body_start = after_fence.find('\n').map(|i| i + 1).unwrap_or(0);
+        let body = &after_fence[body_start..];
+        cleaned = body
+            .rfind("```")
+            .map(|end| body[..end].trim())
+            .unwrap_or_else(|| body.trim());
+    }
+
+    let json_slice = if let (Some(a), Some(b)) = (cleaned.find('{'), cleaned.rfind('}'))
+        && a < b
+    {
+        &cleaned[a..=b]
+    } else if let (Some(a), Some(b)) = (cleaned.find('['), cleaned.rfind(']'))
+        && a < b
+    {
+        &cleaned[a..=b]
+    } else {
+        cleaned
+    };
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_slice) {
+        let items = val
+            .get("lines")
+            .and_then(|v| v.as_array())
+            .or_else(|| val.as_array());
+        if let Some(arr) = items {
+            let mut full_lines = Vec::new();
+            let mut words = Vec::new();
+            let count = arr.len().max(1);
+            for (idx, item) in arr.iter().enumerate() {
+                let text_opt = item
+                    .get("t")
+                    .or_else(|| item.get("text"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(line_txt) = text_opt else {
+                    continue;
+                };
+                let default_y = 0.06 + (idx as f32 / count as f32) * 0.88;
+                let y = item
+                    .get("y")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
+                    .map(|v| v as f32)
+                    .unwrap_or(default_y);
+                let x0 = item
+                    .get("x0")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
+                    .map(|v| v as f32)
+                    .unwrap_or(0.06);
+                let x1 = item
+                    .get("x1")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
+                    .map(|v| v as f32)
+                    .unwrap_or(0.94);
+                push_line_words(line_txt, y, x0, x1, &mut words);
+                full_lines.push(line_txt.to_string());
+            }
+            if !full_lines.is_empty() {
+                return (full_lines.join("\n"), words);
+            }
+        }
+    }
+
+    // Fallback: parse as plain lines distributed top-to-bottom.
+    let lines: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut words = Vec::new();
+    let count = lines.len().max(1);
+    for (idx, line) in lines.iter().enumerate() {
+        let y = 0.06 + (idx as f32 / count as f32) * 0.88;
+        push_line_words(line, y, 0.06, 0.94, &mut words);
+    }
+    (lines.join("\n"), words)
+}
+
+pub(crate) fn index_page_with_vision_http(
+    api_key: &str,
+    model: &str,
+    page_png_bytes: Vec<u8>,
+    cancel_flag: &AtomicBool,
+) -> Result<(String, Vec<rnote_engine::engine::import::ExtractedWord>), String> {
+    use base64::Engine as _;
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err("Abgebrochen".to_string());
+    }
+    let compacted = compact_page_image_with_max(page_png_bytes, 1400, false)
+        .ok_or_else(|| "Seitenbild konnte nicht komprimiert werden.".to_string())?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(compacted);
+
+    let sys = "You are a precise OCR & handwriting transcription indexer. Transcribe ALL visible text on this notebook page (both printed PDF text and handwritten notes/headings/annotations) accurately in reading order from top to bottom. Return ONLY compact JSON in this exact schema (no prose, no markdown explanation): {\"lines\":[{\"t\":\"line text\",\"y\":0.12,\"x0\":0.08,\"x1\":0.88}]} where y, x0, x1 are normalized page coordinates in [0.0, 1.0]. Never invent words that are not visible.";
+    let msgs = vec![
+        serde_json::json!({ "role": "system", "content": sys }),
+        serde_json::json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "Transcribe all printed and handwritten text on this page into the JSON lines array." },
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}") } }
+            ]
+        }),
+    ];
+    let payload = serde_json::json!({
+        "model": model,
+        "messages": msgs,
+    });
+    let payload_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let resp = post_openrouter_chat_http(api_key, &payload_bytes, "90", cancel_flag)
+        .map_err(|e| e.to_string())?;
+    let content = resp.content.unwrap_or_default();
+    Ok(parse_vision_index_response(&content))
 }
 
 mod imp {
@@ -1387,6 +1553,12 @@ impl RnAiChatPanel {
             }
         ));
         imp.input_view.add_controller(key_ctrl);
+    }
+
+    pub(crate) fn current_api_config(&self) -> (String, String) {
+        self.save_current_config();
+        let cfg = self.imp().config.borrow();
+        (cfg.api_key.clone(), cfg.model.clone())
     }
 
     pub(crate) fn init(&self, appwindow: &RnAppWindow) {
@@ -2801,5 +2973,21 @@ mod tests {
         assert!(super::is_vision_model("google/gemini-2.5-flash"));
         assert!(super::is_vision_model("google/gemma-3-27b-it:free"));
         assert!(!super::is_vision_model("deepseek/deepseek-chat"));
+    }
+
+    #[test]
+    fn parses_vision_index_json_and_plaintext_fallback() {
+        let fenced = "```json\n{\"lines\":[{\"t\":\"Satz des Pythagoras\",\"y\":0.2,\"x0\":0.1,\"x1\":0.7},{\"text\":\"Handschrift Notiz\",\"y\":0.5}]}\n```";
+        let (text, words) = super::parse_vision_index_response(fenced);
+        assert!(text.contains("Pythagoras"));
+        assert!(text.contains("Handschrift Notiz"));
+        assert_eq!(words.len(), 5);
+        assert_eq!(words[2].text, "Pythagoras");
+        assert!(words[2].norm_bounds[0] > 0.2);
+
+        let plain = "Erste Zeile Handschrift\nZweite Zeile PDF";
+        let (text2, words2) = super::parse_vision_index_response(plain);
+        assert!(text2.contains("Erste Zeile Handschrift"));
+        assert_eq!(words2.len(), 6);
     }
 }

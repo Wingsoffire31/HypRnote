@@ -69,6 +69,15 @@
                               </object>
                             </child>
                             <child>
+                              <object class="GtkButton" id="search_vision_index_button">
+                                <property name="label">KI-Index</property>
+                                <property name="tooltip-text">PDFs &amp; Handschrift mit KI-Vision für die Suche indexieren (wird im Heft gespeichert)</property>
+                                <style>
+                                  <class name="flat" />
+                                </style>
+                              </object>
+                            </child>
+                            <child>
                               <object class="GtkButton" id="search_prev_button">
                                 <property name="icon-name">go-up-symbolic</property>
                                 <property name="tooltip-text">Vorheriger Treffer (Shift+Enter)</property>

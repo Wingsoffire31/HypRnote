@@ -829,6 +829,13 @@ impl RnAppWindow {
                 }
             }
         ));
+        imp.search_vision_index_button.connect_clicked(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| {
+                window.toggle_vision_search_indexing();
+            }
+        ));
         imp.search_prev_button.connect_clicked(clone!(
             #[weak(rename_to = window)]
             self,
@@ -958,6 +965,185 @@ impl RnAppWindow {
         }
     }
 
+    fn reset_vision_index_button(&self) {
+        let imp = self.imp();
+        imp.vision_index_running.set(false);
+        imp.search_vision_index_button.set_label("KI-Index");
+        imp.search_vision_index_button
+            .remove_css_class("destructive-action");
+    }
+
+    pub(crate) fn toggle_vision_search_indexing(&self) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let imp = self.imp();
+        if imp.vision_index_running.get() {
+            if let Some(flag) = imp.vision_index_cancel.borrow_mut().take() {
+                flag.store(true, Ordering::Relaxed);
+            }
+            self.reset_vision_index_button();
+            imp.search_count_label.set_text("KI-Index gestoppt");
+            return;
+        }
+
+        let (api_key, model) = self.ai_chat_panel().current_api_config();
+        if api_key.trim().is_empty() {
+            self.main_header()
+                .ai_chat_reveal_toggle()
+                .set_active(true);
+            self.overlays().dispatch_toast_error(
+                "Bitte zuerst einen OpenRouter API-Key im KI-Assistent eintragen.",
+            );
+            return;
+        }
+        if !crate::aichat::is_vision_model(&model) {
+            self.main_header()
+                .ai_chat_reveal_toggle()
+                .set_active(true);
+            self.overlays().dispatch_toast_error(
+                "Gewähltes KI-Modell unterstützt keine Bilder — bitte ein Vision-Modell wählen.",
+            );
+            return;
+        }
+
+        let Some(origin_canvas) = self.active_tab_canvas() else {
+            return;
+        };
+        let todo = match origin_canvas.try_engine_ref() {
+            Ok(engine) => engine.unindexed_vision_pages(),
+            Err(_) => {
+                self.overlays().dispatch_toast_error(
+                    "Dokument ist gerade beschäftigt — bitte erneut versuchen.",
+                );
+                return;
+            }
+        };
+        if todo.is_empty() {
+            self.overlays().dispatch_toast_text(
+                "Alle Seiten sind bereits für die Suche indexiert.",
+                crate::overlays::TEXT_TOAST_TIMEOUT_DEFAULT,
+            );
+            self.run_text_search();
+            return;
+        }
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        *imp.vision_index_cancel.borrow_mut() = Some(cancel_flag.clone());
+        imp.vision_index_running.set(true);
+        imp.search_vision_index_button.set_label("Stop");
+        imp.search_vision_index_button
+            .add_css_class("destructive-action");
+
+        let window_weak = self.downgrade();
+        let canvas_weak = origin_canvas.downgrade();
+        let total = todo.len();
+
+        glib::spawn_future_local(async move {
+            let mut done_count = 0usize;
+            let mut last_err: Option<String> = None;
+
+            for (i, (page_num, render_idx, content_hash)) in todo.into_iter().enumerate() {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(window) = window_weak.upgrade() else {
+                    return;
+                };
+                window
+                    .imp()
+                    .search_count_label
+                    .set_text(&format!("KI-Index: {}/{} …", i + 1, total));
+                let Some(canvas) = canvas_weak.upgrade() else {
+                    break;
+                };
+                let rx = match canvas.try_engine_ref() {
+                    Ok(engine) => engine.export_doc_page_png(render_idx, 1.25),
+                    Err(_) => {
+                        last_err = Some("Dokument war während des Exports beschäftigt.".to_string());
+                        continue;
+                    }
+                };
+                let Ok(Ok(png_bytes)) = rx.await else {
+                    last_err = Some(format!("Seite {page_num} konnte nicht gerendert werden."));
+                    continue;
+                };
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let api_key_c = api_key.clone();
+                let model_c = model.clone();
+                let cancel_c = cancel_flag.clone();
+                let res = blocking::unblock(move || {
+                    crate::aichat::index_page_with_vision_http(
+                        &api_key_c, &model_c, png_bytes, &cancel_c,
+                    )
+                })
+                .await;
+
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(window) = window_weak.upgrade() else {
+                    return;
+                };
+                let Some(canvas) = canvas_weak.upgrade() else {
+                    break;
+                };
+
+                match res {
+                    Ok((text, words)) => {
+                        if let Ok(mut engine) = canvas.try_engine_mut() {
+                            let wf = engine.set_vision_page_index(
+                                rnote_engine::document::VisionPageIndex {
+                                    page: page_num,
+                                    text,
+                                    words,
+                                    content_hash,
+                                },
+                            );
+                            drop(engine);
+                            window.handle_widget_flags(wf, &canvas);
+                            done_count += 1;
+                            if window.active_tab_canvas().as_ref() == Some(&canvas)
+                                && !window.imp().search_entry.text().trim().is_empty()
+                            {
+                                window.run_text_search();
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
+            }
+
+            if let Some(window) = window_weak.upgrade() {
+                window.imp().vision_index_cancel.borrow_mut().take();
+                window.reset_vision_index_button();
+                if cancel_flag.load(Ordering::Relaxed) {
+                    window.overlays().dispatch_toast_text(
+                        &format!("KI-Index gestoppt ({done_count}/{total} Seiten gespeichert)."),
+                        crate::overlays::TEXT_TOAST_TIMEOUT_DEFAULT,
+                    );
+                } else if done_count > 0 {
+                    window.overlays().dispatch_toast_text(
+                        &format!("{done_count} Seiten für die Suche indexiert (PDF + Handschrift)."),
+                        crate::overlays::TEXT_TOAST_TIMEOUT_DEFAULT,
+                    );
+                } else if let Some(err) = last_err {
+                    window
+                        .overlays()
+                        .dispatch_toast_error(&format!("KI-Index fehlgeschlagen: {err}"));
+                }
+                window.run_text_search();
+            }
+        });
+    }
+
     fn run_text_search(&self) {
         let imp = self.imp();
         let query = imp.search_entry.text().to_string();
@@ -975,18 +1161,25 @@ impl RnAppWindow {
         if count == 0 {
             let wf = canvas.engine_mut().clear_search_highlights();
             self.handle_widget_flags(wf, &canvas);
+            if imp.vision_index_running.get() {
+                return;
+            }
             if query.trim().is_empty() {
                 imp.search_count_label.set_text("0 / 0");
                 imp.search_count_label.set_tooltip_text(None);
-            } else if canvas.engine_ref().has_unindexed_image_pages() {
-                imp.search_count_label
-                    .set_text("0 Treffer (PDFs ggf. neu importieren)");
-                imp.search_count_label.set_tooltip_text(Some(
-                    "Ältere bereits gespeicherte PDFs haben noch keinen Textindex — neu importierte PDFs werden automatisch wortgenau durchsucht.",
-                ));
             } else {
-                imp.search_count_label.set_text("Keine Treffer");
-                imp.search_count_label.set_tooltip_text(None);
+                let needs_index = canvas.engine_ref().has_unindexed_image_pages()
+                    || !canvas.engine_ref().unindexed_vision_pages().is_empty();
+                if needs_index {
+                    imp.search_count_label
+                        .set_text("0 Treffer — klicke „KI-Index“ für PDFs & Handschrift");
+                    imp.search_count_label.set_tooltip_text(Some(
+                        "Bereits gespeicherte PDFs, Scans und Handschrift mit KI-Vision durchsuchbar machen.",
+                    ));
+                } else {
+                    imp.search_count_label.set_text("Keine Treffer");
+                    imp.search_count_label.set_tooltip_text(None);
+                }
             }
         } else {
             imp.search_count_label.set_tooltip_text(None);

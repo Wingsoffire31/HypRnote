@@ -269,10 +269,10 @@ impl Default for Engine {
     }
 }
 
-/// Detailed search result match inside a `TextStroke`.
+/// Detailed search result match inside a text block, PDF page, or Vision-indexed page.
 #[derive(Debug, Clone)]
 pub struct TextSearchMatch {
-    pub stroke_key: StrokeKey,
+    pub stroke_key: Option<StrokeKey>,
     pub page: usize,
     pub bounds: Aabb,
     pub snippet: String,
@@ -413,7 +413,7 @@ fn map_norm_bounds_to_stroke(
 }
 
 fn collect_word_matches(
-    stroke_key: StrokeKey,
+    stroke_key: Option<StrokeKey>,
     rect: &rnote_compose::shapes::Rectangle,
     pages: &[Aabb],
     words: &[crate::engine::import::ExtractedWord],
@@ -708,6 +708,7 @@ impl Engine {
         self.search_highlight_matches.clear();
         self.search_active_match = None;
         self.document.bookmarks.clear();
+        self.document.vision_search_index.clear();
         self.store.clear() | self.current_pen_update_state() | self.return_to_origin(None)
     }
 
@@ -1145,6 +1146,9 @@ impl Engine {
             );
             let page_count = self.document.pages_bounds(SplitOrder::RowMajor).len();
             self.document.bookmarks.retain(|b| b.page <= page_count);
+            self.document
+                .vision_search_index
+                .retain(|v| v.page <= page_count);
             widget_flags |= self.record(Instant::now()) | self.update_rendering_current_viewport();
             widget_flags.resize = true;
             widget_flags.store_modified = true;
@@ -1587,6 +1591,112 @@ impl Engine {
         Some(Color { r, g, b, a: 1.0 })
     }
 
+    pub fn vision_index_page_count(&self) -> usize {
+        self.document.vision_search_index.len()
+    }
+
+    /// Computes a deterministic 64-bit fingerprint for strokes intersecting `page_bounds`.
+    pub fn page_content_fingerprint(&self, page_bounds: Aabb) -> u64 {
+        use rnote_compose::shapes::Shapeable;
+
+        let keys = self
+            .store
+            .stroke_keys_as_rendered_intersecting_bounds(page_bounds);
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mix = |hash: &mut u64, val: u64| {
+            *hash ^= val;
+            *hash = hash.wrapping_mul(0x100000001b3);
+        };
+        mix(&mut h, keys.len() as u64);
+        for key in keys {
+            if let Some(stroke) = self.store.get_stroke_ref(key) {
+                let kind_tag = match stroke {
+                    Stroke::BrushStroke(_) => 1,
+                    Stroke::ShapeStroke(_) => 2,
+                    Stroke::TextStroke(_) => 3,
+                    Stroke::VectorImage(_) => 4,
+                    Stroke::BitmapImage(_) => 5,
+                };
+                mix(&mut h, kind_tag);
+                let b = stroke.bounds();
+                mix(&mut h, b.mins[0].to_bits());
+                mix(&mut h, b.mins[1].to_bits());
+                mix(&mut h, b.maxs[0].to_bits());
+                mix(&mut h, b.maxs[1].to_bits());
+            }
+        }
+        h
+    }
+
+    /// Returns `(page_num_1based, render_page_index_0based, content_hash)` for pages that
+    /// contain strokes (PDF/images/handwriting/shapes) not yet indexed for the current content.
+    pub fn unindexed_vision_pages(&self) -> Vec<(usize, usize, u64)> {
+        let nav_pages = self.navigation_pages_bounds();
+        let all_pages = crate::page_html::page_bounds_list(self);
+        let mut out = Vec::new();
+        for (idx, &page_bounds) in nav_pages.iter().enumerate() {
+            let page_num = idx + 1;
+            let keys = self
+                .store
+                .stroke_keys_as_rendered_intersecting_bounds(page_bounds);
+            let has_visual = keys.iter().any(|k| {
+                matches!(
+                    self.store.get_stroke_ref(*k),
+                    Some(
+                        Stroke::BrushStroke(_)
+                            | Stroke::ShapeStroke(_)
+                            | Stroke::VectorImage(_)
+                            | Stroke::BitmapImage(_)
+                    )
+                )
+            });
+            if !has_visual {
+                continue;
+            }
+            let fp = self.page_content_fingerprint(page_bounds);
+            if self
+                .document
+                .vision_search_index
+                .iter()
+                .any(|entry| entry.page == page_num && entry.content_hash == fp)
+            {
+                continue;
+            }
+            let c = page_bounds.center();
+            let render_idx = all_pages
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    (a.center() - c)
+                        .length_squared()
+                        .total_cmp(&(b.center() - c).length_squared())
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(idx);
+            out.push((page_num, render_idx, fp));
+        }
+        out
+    }
+
+    /// Inserts or updates a Vision search index entry for `entry.page` (1-based).
+    pub fn set_vision_page_index(&mut self, entry: crate::document::VisionPageIndex) -> WidgetFlags {
+        if let Some(existing) = self
+            .document
+            .vision_search_index
+            .iter_mut()
+            .find(|e| e.page == entry.page)
+        {
+            *existing = entry;
+        } else {
+            self.document.vision_search_index.push(entry);
+            self.document.vision_search_index.sort_by_key(|e| e.page);
+        }
+        WidgetFlags {
+            store_modified: true,
+            ..Default::default()
+        }
+    }
+
     /// Returns `true` if any rendered vector/bitmap image lacks an extracted searchable text layer.
     pub fn has_unindexed_image_pages(&self) -> bool {
         self.store.stroke_keys_as_rendered().into_iter().any(|key| {
@@ -1654,7 +1764,7 @@ impl Engine {
                                 build_search_snippet(&line_norm, &q_effective)
                             };
                             matches.push(TextSearchMatch {
-                                stroke_key: key,
+                                stroke_key: Some(key),
                                 page: page_for_bounds(&pages, line_bounds),
                                 bounds: line_bounds,
                                 snippet,
@@ -1669,7 +1779,7 @@ impl Engine {
                             || whole_norm.contains(&q_effective)
                         {
                             matches.push(TextSearchMatch {
-                                stroke_key: key,
+                                stroke_key: Some(key),
                                 page: page_for_bounds(&pages, stroke_bounds),
                                 bounds: stroke_bounds,
                                 snippet: build_search_snippet(&whole_norm, &q_effective),
@@ -1680,7 +1790,7 @@ impl Engine {
                 Stroke::VectorImage(vi) => {
                     if !vi.extracted_words.is_empty() {
                         collect_word_matches(
-                            key,
+                            Some(key),
                             &vi.rectangle,
                             &pages,
                             &vi.extracted_words,
@@ -1691,7 +1801,7 @@ impl Engine {
                         let txt_norm = normalize_for_search(txt);
                         if txt.to_lowercase().contains(&q_lower) || txt_norm.contains(&q_effective) {
                             matches.push(TextSearchMatch {
-                                stroke_key: key,
+                                stroke_key: Some(key),
                                 page: page_for_bounds(&pages, stroke_bounds),
                                 bounds: stroke_bounds,
                                 snippet: build_search_snippet(&txt_norm, &q_effective),
@@ -1701,7 +1811,7 @@ impl Engine {
                         let plain = normalize_for_search(&strip_xml_tags_for_search(&html.html));
                         if plain.contains(&q_effective) {
                             matches.push(TextSearchMatch {
-                                stroke_key: key,
+                                stroke_key: Some(key),
                                 page: page_for_bounds(&pages, stroke_bounds),
                                 bounds: stroke_bounds,
                                 snippet: build_search_snippet(&plain, &q_effective),
@@ -1711,7 +1821,7 @@ impl Engine {
                         let plain = normalize_for_search(&strip_xml_tags_for_search(&vi.svg_data));
                         if plain.contains(&q_effective) {
                             matches.push(TextSearchMatch {
-                                stroke_key: key,
+                                stroke_key: Some(key),
                                 page: page_for_bounds(&pages, stroke_bounds),
                                 bounds: stroke_bounds,
                                 snippet: build_search_snippet(&plain, &q_effective),
@@ -1722,7 +1832,7 @@ impl Engine {
                 Stroke::BitmapImage(bi) => {
                     if !bi.extracted_words.is_empty() {
                         collect_word_matches(
-                            key,
+                            Some(key),
                             &bi.rectangle,
                             &pages,
                             &bi.extracted_words,
@@ -1733,7 +1843,7 @@ impl Engine {
                         let txt_norm = normalize_for_search(txt);
                         if txt.to_lowercase().contains(&q_lower) || txt_norm.contains(&q_effective) {
                             matches.push(TextSearchMatch {
-                                stroke_key: key,
+                                stroke_key: Some(key),
                                 page: page_for_bounds(&pages, stroke_bounds),
                                 bounds: stroke_bounds,
                                 snippet: build_search_snippet(&txt_norm, &q_effective),
@@ -1743,7 +1853,7 @@ impl Engine {
                         let plain = normalize_for_search(&strip_xml_tags_for_search(&html.html));
                         if plain.contains(&q_effective) {
                             matches.push(TextSearchMatch {
-                                stroke_key: key,
+                                stroke_key: Some(key),
                                 page: page_for_bounds(&pages, stroke_bounds),
                                 bounds: stroke_bounds,
                                 snippet: build_search_snippet(&plain, &q_effective),
@@ -1752,6 +1862,67 @@ impl Engine {
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Also search AI Vision-indexed page transcriptions (covers legacy PDFs, scans & handwriting).
+        let mut vision_matches: Vec<TextSearchMatch> = Vec::new();
+        for entry in &self.document.vision_search_index {
+            let Some(&page_bounds) = pages.get(entry.page.saturating_sub(1)) else {
+                continue;
+            };
+            let page_rect = rnote_compose::shapes::Rectangle::from_half_extents(
+                page_bounds.center(),
+                page_bounds.extents() * 0.5,
+            );
+            let before = vision_matches.len();
+            if !entry.words.is_empty() {
+                collect_word_matches(
+                    None,
+                    &page_rect,
+                    &pages,
+                    &entry.words,
+                    &q_effective,
+                    &mut vision_matches,
+                );
+            }
+            if vision_matches.len() == before && !entry.text.trim().is_empty() {
+                let lines: Vec<&str> = entry.text.lines().collect();
+                let n_lines = lines.len().max(1);
+                let line_h = (page_bounds.extents()[1] / n_lines as f64).max(16.0);
+                for (idx, line) in lines.iter().enumerate() {
+                    let line_lower = line.to_lowercase();
+                    let line_norm = normalize_for_search(line);
+                    if line_lower.contains(&q_lower) || line_norm.contains(&q_effective) {
+                        let y0 = page_bounds.mins[1] + idx as f64 * line_h;
+                        let y1 = (page_bounds.mins[1] + (idx + 1) as f64 * line_h)
+                            .min(page_bounds.maxs[1])
+                            .max(y0 + 14.0);
+                        let line_bounds = Aabb::new(
+                            Vector2::new(page_bounds.mins[0] + 24.0, y0),
+                            Vector2::new(page_bounds.maxs[0] - 24.0, y1),
+                        );
+                        let snippet = if line_lower.contains(&q_lower) {
+                            build_search_snippet(line, &q_lower)
+                        } else {
+                            build_search_snippet(&line_norm, &q_effective)
+                        };
+                        vision_matches.push(TextSearchMatch {
+                            stroke_key: None,
+                            page: entry.page,
+                            bounds: line_bounds,
+                            snippet,
+                        });
+                    }
+                }
+            }
+        }
+        for vm in vision_matches {
+            let duplicate = matches
+                .iter()
+                .any(|m| m.page == vm.page && m.bounds.intersects(&vm.bounds));
+            if !duplicate {
+                matches.push(vm);
             }
         }
 
@@ -1852,6 +2023,9 @@ impl Engine {
             };
             for bookmark in &mut self.document.bookmarks {
                 bookmark.page += pages_needed;
+            }
+            for entry in &mut self.document.vision_search_index {
+                entry.page += pages_needed;
             }
             let stroke = TextStroke::new(content.to_string(), insert_origin, style);
             let key = self.store.insert_stroke(Stroke::TextStroke(stroke), None);
@@ -2114,6 +2288,57 @@ mod navigation_bookmarks_tests {
         assert!(s1.contains("ÜBUNG"));
         let s2 = build_search_snippet("İİa", "a");
         assert!(s2.contains('a'));
+    }
+
+    #[test]
+    fn vision_page_index_roundtrip_search_and_dedup() {
+        use crate::document::VisionPageIndex;
+        use crate::engine::import::ExtractedWord;
+        use crate::strokes::VectorImage;
+
+        let mut engine = Engine::default();
+        engine.document.config.layout = Layout::FixedSize;
+        let format_h = engine.document.config.format.height();
+        engine.document.height = format_h * 2.0;
+
+        let mut vi = VectorImage::default();
+        vi.rectangle = rnote_compose::shapes::Rectangle::from_half_extents(
+            Vector2::new(300.0, 200.0),
+            Vector2::new(200.0, 200.0),
+        );
+        let k_vi = engine.store.insert_stroke(Stroke::VectorImage(vi), None);
+        engine.store.update_geometry_for_stroke(k_vi);
+
+        let todo = engine.unindexed_vision_pages();
+        assert_eq!(todo.len(), 1);
+        let (page_num, _render_idx, hash) = todo[0];
+        assert_eq!(page_num, 1);
+
+        let _ = engine.set_vision_page_index(VisionPageIndex {
+            page: page_num,
+            text: "Handschrift Integralrechnung".to_string(),
+            words: vec![
+                ExtractedWord {
+                    text: "Handschrift".to_string(),
+                    norm_bounds: [0.1, 0.2, 0.4, 0.25],
+                },
+                ExtractedWord {
+                    text: "Integralrechnung".to_string(),
+                    norm_bounds: [0.42, 0.2, 0.8, 0.25],
+                },
+            ],
+            content_hash: hash,
+        });
+
+        assert!(engine.unindexed_vision_pages().is_empty());
+        let hits = engine.search_text_detailed("integralrechnung");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].page, 1);
+        assert!(hits[0].stroke_key.is_none());
+
+        let val = ijson::to_value(&engine.document).expect("serialize doc");
+        let parsed: Document = ijson::from_value(&val).expect("deserialize doc");
+        assert_eq!(parsed.vision_search_index.len(), 1);
     }
 }
 

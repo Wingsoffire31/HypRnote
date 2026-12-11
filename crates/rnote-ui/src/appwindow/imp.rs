@@ -44,6 +44,8 @@ pub(crate) struct RnAppWindow {
     pub(crate) search_matches: RefCell<Vec<rnote_engine::engine::TextSearchMatch>>,
     pub(crate) search_match_idx: Cell<usize>,
     pub(crate) last_search_query: RefCell<String>,
+    pub(crate) vision_index_cancel: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    pub(crate) vision_index_running: Cell<bool>,
 
     #[template_child]
     pub(crate) overview: TemplateChild<adw::TabOverview>,
@@ -61,6 +63,8 @@ pub(crate) struct RnAppWindow {
     pub(crate) search_entry: TemplateChild<gtk4::SearchEntry>,
     #[template_child]
     pub(crate) search_count_label: TemplateChild<gtk4::Label>,
+    #[template_child]
+    pub(crate) search_vision_index_button: TemplateChild<gtk4::Button>,
     #[template_child]
     pub(crate) search_prev_button: TemplateChild<gtk4::Button>,
     #[template_child]
@@ -105,6 +109,8 @@ impl Default for RnAppWindow {
             search_matches: RefCell::new(Vec::new()),
             search_match_idx: Cell::new(0),
             last_search_query: RefCell::new(String::new()),
+            vision_index_cancel: RefCell::new(None),
+            vision_index_running: Cell::new(false),
 
             overview: TemplateChild::<adw::TabOverview>::default(),
             main_header: TemplateChild::<RnMainHeader>::default(),
@@ -114,6 +120,7 @@ impl Default for RnAppWindow {
             search_revealer: TemplateChild::<gtk4::Revealer>::default(),
             search_entry: TemplateChild::<gtk4::SearchEntry>::default(),
             search_count_label: TemplateChild::<gtk4::Label>::default(),
+            search_vision_index_button: TemplateChild::<gtk4::Button>::default(),
             search_prev_button: TemplateChild::<gtk4::Button>::default(),
             search_next_button: TemplateChild::<gtk4::Button>::default(),
             search_close_button: TemplateChild::<gtk4::Button>::default(),
