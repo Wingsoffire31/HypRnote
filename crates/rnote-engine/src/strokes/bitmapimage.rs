@@ -35,6 +35,12 @@ pub struct BitmapImage {
     /// Optional HTML/CSS/JS source when created as an editable HTML artifact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html_source: Option<HtmlArtifactSource>,
+    /// Extracted plain text (e.g. from imported PDF pages via `pdftotext`) for document search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_text: Option<String>,
+    /// Word-level bounding boxes normalized to `[0.0, 1.0]` for exact PDF search highlighting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extracted_words: Vec<crate::engine::import::ExtractedWord>,
     /// Optional multi-frame animation images (first frame is `image`).
     #[serde(skip)]
     pub animation_frames: Vec<Image>,
@@ -49,6 +55,8 @@ impl Default for BitmapImage {
             image: Image::default(),
             rectangle: Rectangle::default(),
             html_source: None,
+            extracted_text: None,
+            extracted_words: Vec::new(),
             animation_frames: Vec::new(),
             animation_fps: 15,
         }
@@ -247,8 +255,8 @@ impl BitmapImage {
     ) -> Result<Vec<Self>, anyhow::Error> {
         // TODO: how to avoid this allocation without lifetime issues?
         let data = Arc::new(to_be_read.to_vec());
-        let pdf = if let Some(password) = password {
-            hayro_syntax::Pdf::new_with_password(data, &password)
+        let pdf = if let Some(ref pw) = password {
+            hayro_syntax::Pdf::new_with_password(data, pw)
                 .map_err(|err| anyhow!("Creating Pdf instance failed, Err: {err:?}"))?
         } else {
             hayro_syntax::Pdf::new(data)
@@ -288,6 +296,8 @@ impl BitmapImage {
 
         let x = insert_pos[0];
         let mut y = insert_pos[1];
+        let pdf_pages =
+            crate::engine::import::extract_pdf_pages_bbox(to_be_read, password.as_deref());
         let render_cache = hayro::RenderCache::new();
 
         // TODO: investigate if this can be parallelized with rayon's `par_iter()`
@@ -346,13 +356,22 @@ impl BitmapImage {
                     }
                 };
 
-                Ok((png_data, image_pos, image_size))
+                Ok((page_i, png_data, image_pos, image_size))
             })
-            .collect::<anyhow::Result<Vec<(Vec<u8>, Vector2, Vector2)>>>()?;
+            .collect::<anyhow::Result<Vec<(usize, Vec<u8>, Vector2, Vector2)>>>()?;
 
         pngs.into_par_iter()
-            .map(|(png_data, pos, size)| {
-                Self::from_image_bytes(&png_data, pos, ImageSizeOption::ImposeSize(size))
+            .map(|(page_i, png_data, pos, size)| {
+                let mut bi = Self::from_image_bytes(&png_data, pos, ImageSizeOption::ImposeSize(size))?;
+                if let Some(page_info) = pdf_pages.get(page_i) {
+                    if !page_info.text.is_empty() {
+                        bi.extracted_text = Some(page_info.text.clone());
+                    }
+                    if !page_info.words.is_empty() {
+                        bi.extracted_words = page_info.words.clone();
+                    }
+                }
+                Ok(bi)
             })
             .collect()
     }

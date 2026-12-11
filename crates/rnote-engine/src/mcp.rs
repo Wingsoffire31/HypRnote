@@ -493,10 +493,10 @@ fn build_shape(spec: McpShapeSpec) -> anyhow::Result<Shape> {
             start: Vector2::new(ensure_finite(x1, "x1")?, ensure_finite(y1, "y1")?),
             end: Vector2::new(ensure_finite(x2, "x2")?, ensure_finite(y2, "y2")?),
         })),
-        McpShapeSpec::Arrow { x1, y1, x2, y2 } => Ok(Shape::Arrow(Arrow {
-            start: Vector2::new(ensure_finite(x1, "x1")?, ensure_finite(y1, "y1")?),
-            tip: Vector2::new(ensure_finite(x2, "x2")?, ensure_finite(y2, "y2")?),
-        })),
+        McpShapeSpec::Arrow { x1, y1, x2, y2 } => Ok(Shape::Arrow(Arrow::new(
+            Vector2::new(ensure_finite(x1, "x1")?, ensure_finite(y1, "y1")?),
+            Vector2::new(ensure_finite(x2, "x2")?, ensure_finite(y2, "y2")?),
+        ))),
         McpShapeSpec::Rectangle {
             x,
             y,

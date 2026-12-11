@@ -361,13 +361,7 @@ fn fit_arrow(points: &[Vector2]) -> Option<(Shape, f64)> {
 
         let score = shaft_err;
         if best.as_ref().is_none_or(|(_, b_err)| score < *b_err) {
-            best = Some((
-                Shape::Arrow(Arrow {
-                    start: shaft_line.start,
-                    tip,
-                }),
-                score,
-            ));
+            best = Some((Shape::Arrow(Arrow::new(shaft_line.start, tip)), score));
         }
     }
     best

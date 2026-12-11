@@ -15,8 +15,8 @@ use futures::StreamExt;
 use gettextrs::gettext;
 use gtk4::{
     Adjustment, DropTarget, EventControllerFocus, EventControllerKey, EventControllerLegacy,
-    IMMulticontext, PropagationPhase, Scrollable, ScrollablePolicy, ScrolledWindow, Widget, gdk,
-    gio, glib, glib::clone, graphene, prelude::*, subclass::prelude::*,
+    GestureClick, IMMulticontext, PropagationPhase, Scrollable, ScrollablePolicy, ScrolledWindow,
+    Widget, gdk, gio, glib, glib::clone, graphene, prelude::*, subclass::prelude::*,
 };
 use notify::EventKind;
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
@@ -53,6 +53,8 @@ struct Connections {
     appwindow_regular_cursor: Option<glib::Binding>,
     appwindow_drawing_cursor: Option<glib::Binding>,
     appwindow_drop_target: Option<glib::SignalHandlerId>,
+    appwindow_eyedropper_pressed: Option<glib::SignalHandlerId>,
+    appwindow_eyedropper_end: Option<glib::SignalHandlerId>,
     appwindow_handle_widget_flags: Option<glib::SignalHandlerId>,
 }
 
@@ -78,6 +80,8 @@ mod imp {
         pub(crate) key_controller: EventControllerKey,
         pub(crate) key_controller_im_context: IMMulticontext,
         pub(crate) focus_controller: EventControllerFocus,
+        pub(crate) eyedropper_gesture: GestureClick,
+        pub(crate) eyedropper_suppress_pointer: Cell<bool>,
         pub(crate) dead_key_composer: Cell<Option<super::input::DeadKey>>,
         pub(crate) drop_target: DropTarget,
         pub(crate) drawing_cursor_enabled: Cell<bool>,
@@ -123,6 +127,12 @@ mod imp {
             key_controller_im_context.set_use_preedit(false);
 
             let focus_controller = EventControllerFocus::new();
+
+            let eyedropper_gesture = GestureClick::builder()
+                .name("eyedropper_gesture")
+                .button(gdk::BUTTON_PRIMARY)
+                .propagation_phase(PropagationPhase::Capture)
+                .build();
 
             let drop_target = DropTarget::builder()
                 .name("canvas_drop_target")
@@ -188,6 +198,8 @@ mod imp {
                 key_controller,
                 key_controller_im_context,
                 focus_controller,
+                eyedropper_gesture,
+                eyedropper_suppress_pointer: Cell::new(false),
                 dead_key_composer: Cell::new(None),
                 drop_target,
                 drawing_cursor_enabled: Cell::new(false),
@@ -251,6 +263,7 @@ mod imp {
             obj.add_controller(self.pointer_controller.clone());
             obj.add_controller(self.key_controller.clone());
             obj.add_controller(self.focus_controller.clone());
+            obj.add_controller(self.eyedropper_gesture.clone());
             obj.add_controller(self.drop_target.clone());
 
             // receive and handle engine tasks
@@ -533,6 +546,9 @@ mod imp {
                 #[upgrade_or]
                 glib::Propagation::Proceed,
                 move |_, event| {
+                    if canvas.imp().eyedropper_suppress_pointer.get() {
+                        return glib::Propagation::Stop;
+                    }
                     let (propagation, new_state, new_stylus_active) =
                         super::input::handle_pointer_controller_event(
                             &canvas,
@@ -1667,6 +1683,42 @@ impl RnCanvas {
             }
         ));
 
+        // Eyedropper capture gesture: samples color directly from rendered canvas without drawing.
+        let appwindow_eyedropper_pressed = self.imp().eyedropper_gesture.connect_pressed(clone!(
+            #[weak(rename_to=canvas)]
+            self,
+            #[weak]
+            appwindow,
+            move |gesture, _, x, y| {
+                let colorpicker = appwindow.overlays().colorpicker();
+                if !colorpicker.eyedropper_active() {
+                    gesture.set_state(gtk4::EventSequenceState::Denied);
+                    return;
+                }
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                canvas.imp().eyedropper_suppress_pointer.set(true);
+                let doc_pos = canvas
+                    .engine_ref()
+                    .camera
+                    .transform()
+                    .inverse()
+                    .transform_point2(Vector2::new(x, y));
+                if let Some(color) = canvas.engine_ref().sample_color_at(doc_pos) {
+                    colorpicker.apply_eyedropper_color(color);
+                } else {
+                    colorpicker.set_eyedropper_active(false);
+                }
+                canvas.update_eyedropper_cursor(false);
+            }
+        ));
+        let appwindow_eyedropper_end = self.imp().eyedropper_gesture.connect_end(clone!(
+            #[weak(rename_to=canvas)]
+            self,
+            move |_, _| {
+                canvas.imp().eyedropper_suppress_pointer.set(false);
+            }
+        ));
+
         // handle widget flags
         let appwindow_handle_widget_flags = self.connect_local(
             "handle-widget-flags",
@@ -1745,6 +1797,18 @@ impl RnCanvas {
             self.imp().drop_target.disconnect(old);
         }
         if let Some(old) = connections
+            .appwindow_eyedropper_pressed
+            .replace(appwindow_eyedropper_pressed)
+        {
+            self.imp().eyedropper_gesture.disconnect(old);
+        }
+        if let Some(old) = connections
+            .appwindow_eyedropper_end
+            .replace(appwindow_eyedropper_end)
+        {
+            self.imp().eyedropper_gesture.disconnect(old);
+        }
+        if let Some(old) = connections
             .appwindow_handle_widget_flags
             .replace(appwindow_handle_widget_flags)
         {
@@ -1755,6 +1819,16 @@ impl RnCanvas {
             .engine_mut()
             .install_config(appwindow.engine_config(), env::pkg_data_dir().ok());
         appwindow.handle_widget_flags(widget_flags, self);
+    }
+
+    pub(crate) fn update_eyedropper_cursor(&self, active: bool) {
+        if active {
+            if let Some(cursor) = gdk::Cursor::from_name("crosshair", None) {
+                self.set_cursor(Some(&cursor));
+            }
+        } else {
+            self.set_cursor(Some(&*self.imp().regular_cursor.borrow()));
+        }
     }
 
     /// Disconnect all connections with references to external objects
@@ -1790,6 +1864,12 @@ impl RnCanvas {
         }
         if let Some(old) = connections.appwindow_drop_target.take() {
             self.imp().drop_target.disconnect(old);
+        }
+        if let Some(old) = connections.appwindow_eyedropper_pressed.take() {
+            self.imp().eyedropper_gesture.disconnect(old);
+        }
+        if let Some(old) = connections.appwindow_eyedropper_end.take() {
+            self.imp().eyedropper_gesture.disconnect(old);
         }
         if let Some(old) = connections.appwindow_handle_widget_flags.take() {
             self.disconnect(old);

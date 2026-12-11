@@ -7,7 +7,7 @@ pub(crate) use colorpad::RnColorPad;
 pub(crate) use colorsetter::RnColorSetter;
 
 // Imports
-use crate::RnAppWindow;
+use crate::{RnAppWindow, RnCanvasWrapper};
 use gtk4::{
     Button, ColorDialog, CompositeTemplate, Label, ScrolledWindow, ToggleButton, Widget, gdk, gio,
     glib, glib::clone, prelude::*, subclass::prelude::*,
@@ -53,6 +53,8 @@ mod imp {
         #[template_child]
         pub(crate) colordialog_button: TemplateChild<Button>,
         #[template_child]
+        pub(crate) eyedropper_button: TemplateChild<ToggleButton>,
+        #[template_child]
         pub(crate) expand_rows_button: TemplateChild<ToggleButton>,
         #[template_child]
         pub(crate) keep_rows_button: TemplateChild<ToggleButton>,
@@ -78,6 +80,7 @@ mod imp {
                 setter_scroller: TemplateChild::default(),
                 setter_rows_box: TemplateChild::default(),
                 colordialog_button: TemplateChild::default(),
+                eyedropper_button: TemplateChild::default(),
                 expand_rows_button: TemplateChild::default(),
                 keep_rows_button: TemplateChild::default(),
                 active_color_label: TemplateChild::default(),
@@ -229,6 +232,10 @@ mod imp {
                 self.expand_rows_button.set_icon_name("pan-down-symbolic");
             }
             self.keep_rows_button.set_visible(expanded);
+            self.eyedropper_button.set_visible(expanded);
+            if !expanded {
+                self.eyedropper_button.set_active(false);
+            }
             scroller.queue_resize();
         }
 
@@ -416,6 +423,41 @@ impl RnColorPicker {
                 }
             }),
         );
+
+        self.imp().eyedropper_button.connect_toggled(clone!(
+            #[weak]
+            appwindow,
+            move |btn| {
+                let active = btn.is_active();
+                let active_canvas = appwindow.active_tab_canvas();
+                let tabview = appwindow.overlays().tabview();
+                for idx in 0..tabview.n_pages() {
+                    let page = tabview.nth_page(idx);
+                    if let Ok(wrapper) = page.child().downcast::<RnCanvasWrapper>() {
+                        let canvas = wrapper.canvas();
+                        let enable =
+                            active && active_canvas.as_ref().is_some_and(|c| c == &canvas);
+                        canvas.update_eyedropper_cursor(enable);
+                    }
+                }
+            }
+        ));
+    }
+
+    pub(crate) fn eyedropper_active(&self) -> bool {
+        self.imp().eyedropper_button.is_active()
+    }
+
+    pub(crate) fn set_eyedropper_active(&self, active: bool) {
+        self.imp().eyedropper_button.set_active(active);
+    }
+
+    /// Applies the sampled color directly as the active stroke/fill color without overwriting
+    /// any color swatch in the palette bar.
+    pub(crate) fn apply_eyedropper_color(&self, color: rnote_compose::Color) {
+        self.deselect_setters();
+        self.set_color_active_pad(gdk::RGBA::from_compose_color(color));
+        self.set_eyedropper_active(false);
     }
 
     fn set_color_active_setter(&self, color: gdk::RGBA) {

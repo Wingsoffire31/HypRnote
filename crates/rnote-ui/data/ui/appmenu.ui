@@ -69,8 +69,12 @@
         </section>
         <section>
           <item>
-            <attribute name="label" translatable="yes">_New</attribute>
+            <attribute name="label" translatable="yes">Neuer _Tab</attribute>
             <attribute name="action">win.new-tab</attribute>
+          </item>
+          <item>
+            <attribute name="label" translatable="yes">Geöffnete Tabs _betrachten</attribute>
+            <attribute name="action">overview.open</attribute>
           </item>
           <item>
             <attribute name="label" translatable="yes">_Open</attribute>

@@ -39,6 +39,7 @@ pub(super) enum ModifyState {
     Idle,
     Translate {
         start_pos: Vector2,
+        start_bounds: Aabb,
         current_pos: Vector2,
         snap_corner: SnapCorner,
     },
@@ -88,6 +89,7 @@ impl Default for SelectorState {
 pub struct Selector {
     pub(super) state: SelectorState,
     pos: Option<Vector2>,
+    pub(super) alignment_guides: Vec<crate::snap::AlignmentGuide>,
 }
 
 impl Default for Selector {
@@ -95,6 +97,7 @@ impl Default for Selector {
         Self {
             state: Default::default(),
             pos: None,
+            alignment_guides: Vec::new(),
         }
     }
 }
@@ -105,6 +108,7 @@ impl PenBehaviour for Selector {
     }
 
     fn deinit(&mut self) -> WidgetFlags {
+        self.alignment_guides.clear();
         WidgetFlags::default()
     }
 
@@ -115,6 +119,7 @@ impl PenBehaviour for Selector {
     fn update_state(&mut self, engine_view: &mut EngineViewMut) -> WidgetFlags {
         let mut widget_flags = WidgetFlags::default();
 
+        self.alignment_guides.clear();
         let selection = engine_view.store.selection_keys_as_rendered();
 
         self.state =
@@ -314,9 +319,16 @@ impl DrawableOnDoc for Selector {
                     && let Some(crate::strokes::Stroke::ShapeStroke(shapestroke)) =
                         engine_view.store.get_stroke_ref(selection[0])
                 {
-                    for pos in Self::shape_edit_handles(&shapestroke.shape) {
+                    for pos in Self::shape_edit_handles(
+                        &shapestroke.shape,
+                        Some(shapestroke.style.stroke_width()),
+                    ) {
                         bounds.merge(&Aabb::from_half_extents(pos, pad));
                     }
+                }
+                for guide in &self.alignment_guides {
+                    bounds.merge(&Aabb::from_half_extents(guide.start, pad));
+                    bounds.merge(&Aabb::from_half_extents(guide.end, pad));
                 }
                 Some(bounds)
             }
@@ -458,7 +470,10 @@ impl DrawableOnDoc for Selector {
                     && let Some(crate::strokes::Stroke::ShapeStroke(shapestroke)) =
                         engine_view.store.get_stroke_ref(selection[0])
                 {
-                    let handles = Self::shape_edit_handles(&shapestroke.shape);
+                    let handles = Self::shape_edit_handles(
+                        &shapestroke.shape,
+                        Some(shapestroke.style.stroke_width()),
+                    );
                     if !handles.is_empty() {
                         // Draw dashed tangent lines for Bezier control points
                         match &shapestroke.shape {
@@ -536,6 +551,23 @@ impl DrawableOnDoc for Selector {
                         )?;
                     }
                     _ => {}
+                }
+
+                if !self.alignment_guides.is_empty() {
+                    let mut dash = piet::StrokeStyle::new();
+                    dash.set_dash_pattern(vec![5.0 / total_zoom, 4.0 / total_zoom]);
+                    let guide_col = piet::Color::rgba8(224, 27, 132, 210);
+                    for guide in &self.alignment_guides {
+                        cx.stroke_styled(
+                            kurbo::Line::new(
+                                guide.start.to_kurbo_point(),
+                                guide.end.to_kurbo_point(),
+                            ),
+                            &guide_col,
+                            1.25 / total_zoom,
+                            &dash,
+                        );
+                    }
                 }
             }
         }
@@ -900,10 +932,18 @@ impl Selector {
     }
 
     /// Returns draggable vertex / control-point handles in document space for a single selected shape.
-    pub(super) fn shape_edit_handles(shape: &rnote_compose::Shape) -> Vec<Vector2> {
+    pub(super) fn shape_edit_handles(
+        shape: &rnote_compose::Shape,
+        stroke_width: Option<f64>,
+    ) -> Vec<Vector2> {
         match shape {
             rnote_compose::Shape::Line(line) => vec![line.start, line.end],
-            rnote_compose::Shape::Arrow(arrow) => vec![arrow.start, arrow.tip],
+            rnote_compose::Shape::Arrow(arrow) => vec![
+                arrow.start,
+                arrow.tip,
+                arrow.compute_lline(stroke_width),
+                arrow.compute_rline(stroke_width),
+            ],
             rnote_compose::Shape::Rectangle(rect) => {
                 let hx = rect.cuboid.half_extents[0];
                 let hy = rect.cuboid.half_extents[1];
@@ -968,6 +1008,7 @@ impl Selector {
             rnote_compose::Shape::Arrow(arrow) => match handle_index {
                 0 => arrow.start = snap_endpoint(arrow.tip, new_pos),
                 1 => arrow.tip = snap_endpoint(arrow.start, new_pos),
+                2 | 3 => arrow.tip_length = Some((new_pos - arrow.tip).length().max(2.0)),
                 _ => {}
             },
             rnote_compose::Shape::Rectangle(rect) => {
@@ -1066,7 +1107,7 @@ mod tests {
             start: Vector2::new(10.0, 20.0),
             end: Vector2::new(100.0, 20.0),
         });
-        let handles = Selector::shape_edit_handles(&shape);
+        let handles = Selector::shape_edit_handles(&shape, None);
         assert_eq!(handles, vec![Vector2::new(10.0, 20.0), Vector2::new(100.0, 20.0)]);
 
         Selector::apply_shape_handle_drag(&mut shape, 1, Vector2::new(150.0, 40.0), false);
@@ -1075,5 +1116,49 @@ mod tests {
         };
         assert_eq!(line.start, Vector2::new(10.0, 20.0));
         assert_eq!(line.end, Vector2::new(150.0, 40.0));
+    }
+
+    #[test]
+    fn shape_edit_handles_adjusts_arrow_tip_length() {
+        use rnote_compose::shapes::Arrow;
+
+        let mut shape = Shape::Arrow(Arrow::new(Vector2::ZERO, Vector2::new(100.0, 0.0)));
+        let handles = Selector::shape_edit_handles(&shape, Some(2.0));
+        assert_eq!(handles.len(), 4);
+        assert_eq!(handles[0], Vector2::ZERO);
+        assert_eq!(handles[1], Vector2::new(100.0, 0.0));
+
+        // Dragging wing handle adjusts tip_length symmetrically for both wing points.
+        Selector::apply_shape_handle_drag(&mut shape, 2, Vector2::new(80.0, 15.0), false);
+        let expected_len = (Vector2::new(80.0, 15.0) - Vector2::new(100.0, 0.0)).length();
+        let Shape::Arrow(arrow) = &shape else {
+            panic!("expected arrow");
+        };
+        assert!((arrow.tip_length.unwrap() - expected_len).abs() < 1e-9);
+
+        let updated_handles = Selector::shape_edit_handles(&shape, Some(2.0));
+        assert!(((updated_handles[2] - arrow.tip).length() - expected_len).abs() < 1e-6);
+        assert!(((updated_handles[3] - arrow.tip).length() - expected_len).abs() < 1e-6);
+    }
+
+    #[test]
+    fn thin_arrow_wing_handle_wins_nearest_pick_over_tip() {
+        use rnote_compose::shapes::Arrow;
+
+        let shape = Shape::Arrow(Arrow::new(Vector2::ZERO, Vector2::new(100.0, 0.0)));
+        let handles = Selector::shape_edit_handles(&shape, Some(1.0));
+        let click_pos = handles[2];
+        let hit_r = 10.0;
+        let picked = handles
+            .into_iter()
+            .enumerate()
+            .filter(|(_, pt)| (*pt - click_pos).length() <= hit_r)
+            .min_by(|(_, a), (_, b)| {
+                (*a - click_pos)
+                    .length_squared()
+                    .total_cmp(&(*b - click_pos).length_squared())
+            })
+            .map(|(idx, _)| idx);
+        assert_eq!(picked, Some(2));
     }
 }

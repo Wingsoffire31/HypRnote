@@ -2,9 +2,10 @@
 use crate::StrokeStore;
 use crate::store::StrokeKey;
 use crate::strokes::Stroke;
-use p2d::bounding_volume::Aabb;
+use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::math::Vector2;
 use rnote_compose::shapes::Shape;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SnapCorner {
@@ -249,6 +250,116 @@ pub fn snap_shape_to_store(
     (shape, indicator)
 }
 
+/// Visual alignment guide line segment rendered in document space while translating a selection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlignmentGuide {
+    pub start: Vector2,
+    pub end: Vector2,
+}
+
+/// Snaps `moving_bounds` horizontally/vertically against centers and edges of nearby non-excluded
+/// shapes, images, and text blocks, returning `(snap_delta, visual_guides)`.
+pub fn snap_translation_to_store(
+    store: &StrokeStore,
+    excluded: &[StrokeKey],
+    moving_bounds: Aabb,
+    viewport: Aabb,
+    threshold: f64,
+) -> (Vector2, Vec<AlignmentGuide>) {
+    use rnote_compose::shapes::Shapeable;
+
+    if threshold <= 0.0 || !threshold.is_finite() {
+        return (Vector2::ZERO, Vec::new());
+    }
+
+    let mov_xs = [
+        moving_bounds.mins[0],
+        moving_bounds.center()[0],
+        moving_bounds.maxs[0],
+    ];
+    let mov_ys = [
+        moving_bounds.mins[1],
+        moving_bounds.center()[1],
+        moving_bounds.maxs[1],
+    ];
+
+    let excluded_set: HashSet<StrokeKey> = excluded.iter().copied().collect();
+    let search_bounds = viewport.merged(&moving_bounds).loosened(200.0);
+
+    // (abs_dist, delta, target_coord, other_bounds)
+    let mut best_x: Option<(f64, f64, f64, Aabb)> = None;
+    let mut best_y: Option<(f64, f64, f64, Aabb)> = None;
+
+    for key in store.stroke_keys_as_rendered_intersecting_bounds(search_bounds) {
+        if excluded_set.contains(&key) {
+            continue;
+        }
+        let Some(stroke) = store.get_stroke_ref(key) else {
+            continue;
+        };
+        if !matches!(
+            stroke,
+            Stroke::ShapeStroke(_)
+                | Stroke::BitmapImage(_)
+                | Stroke::VectorImage(_)
+                | Stroke::TextStroke(_)
+        ) {
+            continue;
+        }
+        let tb = stroke.bounds();
+        let tgt_xs = [tb.mins[0], tb.center()[0], tb.maxs[0]];
+        let tgt_ys = [tb.mins[1], tb.center()[1], tb.maxs[1]];
+
+        for &mx in &mov_xs {
+            for &tx in &tgt_xs {
+                let delta = tx - mx;
+                let dist = delta.abs();
+                if dist <= threshold && best_x.as_ref().is_none_or(|b| dist < b.0) {
+                    best_x = Some((dist, delta, tx, tb));
+                }
+            }
+        }
+        for &my in &mov_ys {
+            for &ty in &tgt_ys {
+                let delta = ty - my;
+                let dist = delta.abs();
+                if dist <= threshold && best_y.as_ref().is_none_or(|b| dist < b.0) {
+                    best_y = Some((dist, delta, ty, tb));
+                }
+            }
+        }
+    }
+
+    let dx = best_x.as_ref().map(|b| b.1).unwrap_or(0.0);
+    let dy = best_y.as_ref().map(|b| b.1).unwrap_or(0.0);
+    let snap_delta = Vector2::new(dx, dy);
+    let snapped_bounds = Aabb::new(
+        moving_bounds.mins + snap_delta,
+        moving_bounds.maxs + snap_delta,
+    );
+
+    let mut guides = Vec::new();
+    const GUIDE_PAD: f64 = 24.0;
+    if let Some((_, _, x_line, tb)) = best_x {
+        let min_y = snapped_bounds.mins[1].min(tb.mins[1]) - GUIDE_PAD;
+        let max_y = snapped_bounds.maxs[1].max(tb.maxs[1]) + GUIDE_PAD;
+        guides.push(AlignmentGuide {
+            start: Vector2::new(x_line, min_y),
+            end: Vector2::new(x_line, max_y),
+        });
+    }
+    if let Some((_, _, y_line, tb)) = best_y {
+        let min_x = snapped_bounds.mins[0].min(tb.mins[0]) - GUIDE_PAD;
+        let max_x = snapped_bounds.maxs[0].max(tb.maxs[0]) + GUIDE_PAD;
+        guides.push(AlignmentGuide {
+            start: Vector2::new(min_x, y_line),
+            end: Vector2::new(max_x, y_line),
+        });
+    }
+
+    (snap_delta, guides)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +412,42 @@ mod tests {
             panic!("expected line");
         };
         assert!((line.end - line.start).length() > 1e-3);
+    }
+
+    #[test]
+    fn snaps_translation_to_center_and_emits_alignment_guide() {
+        use rnote_compose::shapes::Rectangle;
+        use rnote_compose::shapes::Shapeable;
+
+        let mut store = StrokeStore::default();
+        let target = ShapeStroke::new(
+            Shape::Rectangle(Rectangle::from_half_extents(
+                Vector2::new(200.0, 100.0),
+                Vector2::new(40.0, 20.0),
+            )),
+            Style::default(),
+        );
+        let k_target = store.insert_stroke(Stroke::ShapeStroke(target), None);
+        store.update_geometry_for_stroke(k_target);
+
+        let moving = ShapeStroke::new(
+            Shape::Rectangle(Rectangle::from_half_extents(
+                Vector2::new(205.0, 300.0),
+                Vector2::new(30.0, 20.0),
+            )),
+            Style::default(),
+        );
+        let moving_bounds = moving.bounds();
+        let k_moving = store.insert_stroke(Stroke::ShapeStroke(moving), None);
+        store.update_geometry_for_stroke(k_moving);
+
+        let viewport = Aabb::new(Vector2::new(0.0, 0.0), Vector2::new(800.0, 800.0));
+        let (delta, guides) =
+            snap_translation_to_store(&store, &[k_moving], moving_bounds, viewport, 10.0);
+        assert!((delta.x + 5.0).abs() < 1e-6);
+        assert!(delta.y.abs() < 1e-6);
+        assert_eq!(guides.len(), 1);
+        assert!((guides[0].start.x - 200.0).abs() < 1e-6);
+        assert!((guides[0].end.x - 200.0).abs() < 1e-6);
     }
 }

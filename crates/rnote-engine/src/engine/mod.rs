@@ -230,6 +230,11 @@ pub struct Engine {
     #[cfg(feature = "ui")]
     #[serde(skip)]
     origin_indicator_rendernode: Option<gtk4::gsk::RenderNode>,
+    // Transient search highlights (not serialized)
+    #[serde(skip)]
+    pub(crate) search_highlight_matches: Vec<Aabb>,
+    #[serde(skip)]
+    pub(crate) search_active_match: Option<Aabb>,
 }
 
 impl Default for Engine {
@@ -258,8 +263,290 @@ impl Default for Engine {
             origin_indicator_texture: None,
             #[cfg(feature = "ui")]
             origin_indicator_rendernode: None,
+            search_highlight_matches: Vec::new(),
+            search_active_match: None,
         }
     }
+}
+
+/// Detailed search result match inside a `TextStroke`.
+#[derive(Debug, Clone)]
+pub struct TextSearchMatch {
+    pub stroke_key: StrokeKey,
+    pub page: usize,
+    pub bounds: Aabb,
+    pub snippet: String,
+}
+
+fn normalize_for_search(text: &str) -> String {
+    let dehyphenated = text.replace("-\r\n", "").replace("-\n", "");
+    let mut out = String::with_capacity(dehyphenated.len());
+    let mut prev_space = true;
+    for ch in dehyphenated.chars() {
+        if ch == '\u{00ad}' || matches!(ch, '*' | '_' | '`' | '#' | '~' | '$') {
+            continue;
+        }
+        // Expand common PDF typographic ligatures so word searches match naturally.
+        match ch {
+            '\u{fb00}' => {
+                out.push_str("ff");
+                prev_space = false;
+                continue;
+            }
+            '\u{fb01}' => {
+                out.push_str("fi");
+                prev_space = false;
+                continue;
+            }
+            '\u{fb02}' => {
+                out.push_str("fl");
+                prev_space = false;
+                continue;
+            }
+            '\u{fb03}' => {
+                out.push_str("ffi");
+                prev_space = false;
+                continue;
+            }
+            '\u{fb04}' => {
+                out.push_str("ffl");
+                prev_space = false;
+                continue;
+            }
+            _ => {}
+        }
+        if ch.is_whitespace() || ch == '\u{00a0}' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn build_search_snippet(text: &str, query_lower: &str) -> String {
+    let single_line: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .collect();
+    let lower = single_line.to_lowercase();
+    let Some(byte_pos) = lower.find(query_lower) else {
+        return single_line.chars().take(60).collect();
+    };
+    let total_chars = single_line.chars().count();
+    let match_char_idx = lower[..byte_pos].chars().count().min(total_chars);
+    let start = match_char_idx.saturating_sub(20);
+    let end = (start + 60).min(total_chars);
+    let core: String = single_line.chars().skip(start).take(end - start).collect();
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < total_chars { "…" } else { "" };
+    format!("{prefix}{}{suffix}", core.trim())
+}
+
+fn strip_xml_tags_for_search(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len().min(32_768));
+    let mut in_tag = false;
+    let mut prev_space = true;
+    for ch in xml.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            }
+            '>' => in_tag = false,
+            _ if in_tag => {}
+            c if c.is_whitespace() => {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            }
+            c => {
+                out.push(c);
+                prev_space = false;
+            }
+        }
+    }
+    out
+}
+
+fn map_norm_bounds_to_stroke(
+    rect: &rnote_compose::shapes::Rectangle,
+    norm: [f32; 4],
+) -> Aabb {
+    let hw = rect.cuboid.half_extents[0];
+    let hh = rect.cuboid.half_extents[1];
+    let lx0 = (2.0 * (norm[0] as f64) - 1.0) * hw;
+    let ly0 = (2.0 * (norm[1] as f64) - 1.0) * hh;
+    let lx1 = (2.0 * (norm[2] as f64) - 1.0) * hw;
+    let ly1 = (2.0 * (norm[3] as f64) - 1.0) * hh;
+
+    let corners = [
+        rect.affine.transform_point2(Vector2::new(lx0, ly0)),
+        rect.affine.transform_point2(Vector2::new(lx1, ly0)),
+        rect.affine.transform_point2(Vector2::new(lx0, ly1)),
+        rect.affine.transform_point2(Vector2::new(lx1, ly1)),
+    ];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for c in corners {
+        min_x = min_x.min(c[0]);
+        min_y = min_y.min(c[1]);
+        max_x = max_x.max(c[0]);
+        max_y = max_y.max(c[1]);
+    }
+    Aabb::new(
+        Vector2::new(min_x, min_y),
+        Vector2::new(max_x.max(min_x + 4.0), max_y.max(min_y + 4.0)),
+    )
+}
+
+fn collect_word_matches(
+    stroke_key: StrokeKey,
+    rect: &rnote_compose::shapes::Rectangle,
+    pages: &[Aabb],
+    words: &[crate::engine::import::ExtractedWord],
+    q_norm: &str,
+    out: &mut Vec<TextSearchMatch>,
+) {
+    let q_tokens: Vec<&str> = q_norm.split_whitespace().collect();
+    if q_tokens.is_empty() || words.is_empty() {
+        return;
+    }
+
+    if q_tokens.len() == 1 {
+        let needle = q_tokens[0];
+        let mut i = 0;
+        while i < words.len() {
+            let w_norm = normalize_for_search(&words[i].text);
+            let mut matched_span: Option<usize> = None;
+
+            if w_norm.contains(needle) {
+                matched_span = Some(1);
+            } else if words[i].text.ends_with('-') && i + 1 < words.len() {
+                let joined = format!(
+                    "{}{}",
+                    words[i].text.trim_end_matches('-'),
+                    words[i + 1].text
+                );
+                if normalize_for_search(&joined).contains(needle) {
+                    matched_span = Some(2);
+                }
+            }
+
+            if let Some(span) = matched_span {
+                let mut merged = words[i].norm_bounds;
+                for w in &words[i + 1..i + span] {
+                    merged[0] = merged[0].min(w.norm_bounds[0]);
+                    merged[1] = merged[1].min(w.norm_bounds[1]);
+                    merged[2] = merged[2].max(w.norm_bounds[2]);
+                    merged[3] = merged[3].max(w.norm_bounds[3]);
+                }
+                let snippet_start = i.saturating_sub(3);
+                let snippet_end = (i + span + 4).min(words.len());
+                let snippet = words[snippet_start..snippet_end]
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let bounds = map_norm_bounds_to_stroke(rect, merged);
+                out.push(TextSearchMatch {
+                    stroke_key,
+                    page: page_for_bounds(pages, bounds),
+                    bounds,
+                    snippet,
+                });
+                i += span;
+            } else {
+                i += 1;
+            }
+        }
+    } else {
+        let win_len = q_tokens.len();
+        if words.len() < win_len {
+            return;
+        }
+        let mut i = 0;
+        while i + win_len <= words.len() {
+            let mut matched_span = None;
+            let max_span = (win_len + 2).min(words.len() - i);
+            for span in win_len..=max_span {
+                let mut joined = String::new();
+                for j in 0..span {
+                    let w = words[i + j].text.as_str();
+                    if w.ends_with('-') && j + 1 < span {
+                        joined.push_str(w.trim_end_matches('-'));
+                    } else {
+                        joined.push_str(w);
+                        if j + 1 < span {
+                            joined.push(' ');
+                        }
+                    }
+                }
+                if normalize_for_search(&joined).contains(q_norm) {
+                    matched_span = Some(span);
+                    break;
+                }
+            }
+            if let Some(span) = matched_span {
+                let mut merged = words[i].norm_bounds;
+                for w in &words[i + 1..i + span] {
+                    merged[0] = merged[0].min(w.norm_bounds[0]);
+                    merged[1] = merged[1].min(w.norm_bounds[1]);
+                    merged[2] = merged[2].max(w.norm_bounds[2]);
+                    merged[3] = merged[3].max(w.norm_bounds[3]);
+                }
+                let snippet_start = i.saturating_sub(2);
+                let snippet_end = (i + span + 3).min(words.len());
+                let snippet = words[snippet_start..snippet_end]
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let bounds = map_norm_bounds_to_stroke(rect, merged);
+                out.push(TextSearchMatch {
+                    stroke_key,
+                    page: page_for_bounds(pages, bounds),
+                    bounds,
+                    snippet,
+                });
+                i += span;
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+fn page_for_bounds(pages: &[Aabb], bounds: Aabb) -> usize {
+    let center = bounds.center();
+    pages
+        .iter()
+        .position(|p| p.contains_local_point(center.into()))
+        .or_else(|| {
+            pages
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    (a.center() - center)
+                        .length_squared()
+                        .total_cmp(&(b.center() - center).length_squared())
+                })
+                .map(|(i, _)| i)
+        })
+        .map(|i| i + 1)
+        .unwrap_or(1)
 }
 
 impl Engine {
@@ -364,6 +651,8 @@ impl Engine {
 
     /// Imports an engine snapshot. A save file should always be loaded with this method.
     pub fn load_snapshot(&mut self, snapshot: EngineSnapshot) -> WidgetFlags {
+        self.search_highlight_matches.clear();
+        self.search_active_match = None;
         self.document = snapshot.document.extract_snapshot_data();
         self.camera = snapshot.camera.extract_snapshot_data();
         let mut widget_flags = self.store.import_from_snapshot(&snapshot)
@@ -388,6 +677,8 @@ impl Engine {
 
     /// Undo the latest changes.
     pub fn undo(&mut self, now: Instant) -> WidgetFlags {
+        self.search_highlight_matches.clear();
+        self.search_active_match = None;
         self.store.undo(now)
             | self.doc_resize_autoexpand()
             | self.current_pen_update_state()
@@ -396,6 +687,8 @@ impl Engine {
 
     /// Redo the latest changes.
     pub fn redo(&mut self, now: Instant) -> WidgetFlags {
+        self.search_highlight_matches.clear();
+        self.search_active_match = None;
         self.store.redo(now)
             | self.doc_resize_autoexpand()
             | self.current_pen_update_state()
@@ -412,6 +705,9 @@ impl Engine {
 
     // Clears the entire engine.
     pub fn clear(&mut self) -> WidgetFlags {
+        self.search_highlight_matches.clear();
+        self.search_active_match = None;
+        self.document.bookmarks.clear();
         self.store.clear() | self.current_pen_update_state() | self.return_to_origin(None)
     }
 
@@ -847,6 +1143,8 @@ impl Engine {
                     .keys_below_y(self.document.y + self.document.height),
                 true,
             );
+            let page_count = self.document.pages_bounds(SplitOrder::RowMajor).len();
+            self.document.bookmarks.retain(|b| b.page <= page_count);
             widget_flags |= self.record(Instant::now()) | self.update_rendering_current_viewport();
             widget_flags.resize = true;
             widget_flags.store_modified = true;
@@ -980,6 +1278,11 @@ impl Engine {
 
     pub fn nothing_selected(&self) -> bool {
         self.store.selection_keys_unordered().is_empty()
+    }
+
+    pub fn selection_bounds(&self) -> Option<Aabb> {
+        let keys = self.store.selection_keys_as_rendered();
+        self.store.bounds_for_strokes(&keys)
     }
 
     /// Returns a copy of the single selected image stroke, if exactly one image is selected.
@@ -1173,6 +1476,645 @@ impl Engine {
         });
         matches
     }
+
+    /// Returns all bookmarks stored on the document.
+    pub fn bookmarks(&self) -> &[crate::document::PageBookmark] {
+        &self.document.bookmarks
+    }
+
+    /// Inserts or updates a bookmark for `page` (1-based).
+    pub fn set_bookmark(
+        &mut self,
+        page: usize,
+        title: String,
+        color: Option<String>,
+    ) -> WidgetFlags {
+        let page = page.max(1);
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            return WidgetFlags::default();
+        }
+        if let Some(existing) = self.document.bookmarks.iter_mut().find(|b| b.page == page) {
+            existing.title = title;
+            existing.color = color;
+        } else {
+            self.document.bookmarks.push(crate::document::PageBookmark {
+                page,
+                title,
+                color,
+            });
+            self.document.bookmarks.sort_by_key(|b| b.page);
+        }
+        let mut widget_flags = WidgetFlags::default();
+        widget_flags.store_modified = true;
+        widget_flags.refresh_ui = true;
+        widget_flags
+    }
+
+    /// Removes the bookmark on `page` (1-based), if present.
+    pub fn remove_bookmark(&mut self, page: usize) -> WidgetFlags {
+        let prev_len = self.document.bookmarks.len();
+        self.document.bookmarks.retain(|b| b.page != page);
+        let mut widget_flags = WidgetFlags::default();
+        if self.document.bookmarks.len() != prev_len {
+            widget_flags.store_modified = true;
+            widget_flags.refresh_ui = true;
+        }
+        widget_flags
+    }
+
+    /// Sets transient canvas highlight rectangles for active search results.
+    pub fn set_search_highlights(&mut self, matches: Vec<Aabb>, active: Option<Aabb>) -> WidgetFlags {
+        self.search_highlight_matches = matches;
+        self.search_active_match = active;
+        WidgetFlags {
+            redraw: true,
+            ..Default::default()
+        }
+    }
+
+    /// Clears transient search highlights from the canvas.
+    pub fn clear_search_highlights(&mut self) -> WidgetFlags {
+        if self.search_highlight_matches.is_empty() && self.search_active_match.is_none() {
+            return WidgetFlags::default();
+        }
+        self.search_highlight_matches.clear();
+        self.search_active_match = None;
+        WidgetFlags {
+            redraw: true,
+            ..Default::default()
+        }
+    }
+
+    /// Samples the rendered color at `doc_pos` (across PDFs, images, typed text, strokes, and background).
+    pub fn sample_color_at(&self, doc_pos: Vector2) -> Option<Color> {
+        let half = Vector2::splat(1.5);
+        let sample_bounds = Aabb::new(doc_pos - half, doc_pos + half);
+        let keys = self
+            .store
+            .stroke_keys_as_rendered_intersecting_bounds(sample_bounds);
+        let content = self
+            .stroke_content_from_sorted_keys(keys)
+            .with_bounds(sample_bounds);
+        let img = Image::gen_with_cairo(
+            |cairo_cx| content.draw_to_cairo(cairo_cx, true, true, false, 0.0, 2.0),
+            sample_bounds,
+            2.0,
+        )
+        .ok()?;
+        let w = img.pixel_width as usize;
+        let h = img.pixel_height as usize;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let cx = w / 2;
+        let cy = h / 2;
+        let idx = (cy * w + cx) * 4;
+        let bytes = img.data.as_ref();
+        if idx + 3 >= bytes.len() {
+            return None;
+        }
+        let a = f64::from(bytes[idx + 3]) / 255.0;
+        let (r, g, b) = if a > 1e-4 {
+            (
+                (f64::from(bytes[idx]) / 255.0 / a).clamp(0.0, 1.0),
+                (f64::from(bytes[idx + 1]) / 255.0 / a).clamp(0.0, 1.0),
+                (f64::from(bytes[idx + 2]) / 255.0 / a).clamp(0.0, 1.0),
+            )
+        } else {
+            (1.0, 1.0, 1.0)
+        };
+        Some(Color { r, g, b, a: 1.0 })
+    }
+
+    /// Returns `true` if any rendered vector/bitmap image lacks an extracted searchable text layer.
+    pub fn has_unindexed_image_pages(&self) -> bool {
+        self.store.stroke_keys_as_rendered().into_iter().any(|key| {
+            match self.store.get_stroke_ref(key) {
+                Some(Stroke::VectorImage(vi)) => {
+                    vi.extracted_text.is_none()
+                        && vi.extracted_words.is_empty()
+                        && vi.html_source.is_none()
+                        && !vi.svg_data.contains("<text")
+                }
+                Some(Stroke::BitmapImage(bi)) => {
+                    bi.extracted_text.is_none()
+                        && bi.extracted_words.is_empty()
+                        && bi.html_source.is_none()
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// Case-insensitive search across typed/Markdown text, HTML artifacts, and imported PDF text.
+    pub fn search_text_detailed(&self, query: &str) -> Vec<TextSearchMatch> {
+        use rnote_compose::shapes::Shapeable;
+        let q_lower = query.trim().to_lowercase();
+        let q_norm = normalize_for_search(query);
+        if q_lower.is_empty() && q_norm.is_empty() {
+            return Vec::new();
+        }
+        let q_effective = if q_norm.is_empty() {
+            q_lower.clone()
+        } else {
+            q_norm
+        };
+
+        let pages = self.navigation_pages_bounds();
+        let mut matches: Vec<TextSearchMatch> = Vec::new();
+
+        for key in self.store.stroke_keys_as_rendered() {
+            let Some(stroke) = self.store.get_stroke_ref(key) else {
+                continue;
+            };
+            let stroke_bounds = stroke.bounds();
+            match stroke {
+                Stroke::TextStroke(ts) => {
+                    let lines: Vec<&str> = ts.text.lines().collect();
+                    let n_lines = lines.len().max(1);
+                    let line_h = (stroke_bounds.extents()[1] / n_lines as f64).max(16.0);
+                    let mut line_hits = 0usize;
+
+                    for (idx, line) in lines.iter().enumerate() {
+                        let line_lower = line.to_lowercase();
+                        let line_norm = normalize_for_search(line);
+                        if line_lower.contains(&q_lower) || line_norm.contains(&q_effective) {
+                            let y0 = stroke_bounds.mins[1] + idx as f64 * line_h;
+                            let y1 = (stroke_bounds.mins[1] + (idx + 1) as f64 * line_h)
+                                .min(stroke_bounds.maxs[1])
+                                .max(y0 + 14.0);
+                            let line_bounds = Aabb::new(
+                                Vector2::new(stroke_bounds.mins[0], y0),
+                                Vector2::new(stroke_bounds.maxs[0], y1),
+                            );
+                            let snippet = if line_lower.contains(&q_lower) {
+                                build_search_snippet(line, &q_lower)
+                            } else {
+                                build_search_snippet(&line_norm, &q_effective)
+                            };
+                            matches.push(TextSearchMatch {
+                                stroke_key: key,
+                                page: page_for_bounds(&pages, line_bounds),
+                                bounds: line_bounds,
+                                snippet,
+                            });
+                            line_hits += 1;
+                        }
+                    }
+
+                    if line_hits == 0 {
+                        let whole_norm = normalize_for_search(&ts.text);
+                        if ts.text.to_lowercase().contains(&q_lower)
+                            || whole_norm.contains(&q_effective)
+                        {
+                            matches.push(TextSearchMatch {
+                                stroke_key: key,
+                                page: page_for_bounds(&pages, stroke_bounds),
+                                bounds: stroke_bounds,
+                                snippet: build_search_snippet(&whole_norm, &q_effective),
+                            });
+                        }
+                    }
+                }
+                Stroke::VectorImage(vi) => {
+                    if !vi.extracted_words.is_empty() {
+                        collect_word_matches(
+                            key,
+                            &vi.rectangle,
+                            &pages,
+                            &vi.extracted_words,
+                            &q_effective,
+                            &mut matches,
+                        );
+                    } else if let Some(txt) = vi.extracted_text.as_deref() {
+                        let txt_norm = normalize_for_search(txt);
+                        if txt.to_lowercase().contains(&q_lower) || txt_norm.contains(&q_effective) {
+                            matches.push(TextSearchMatch {
+                                stroke_key: key,
+                                page: page_for_bounds(&pages, stroke_bounds),
+                                bounds: stroke_bounds,
+                                snippet: build_search_snippet(&txt_norm, &q_effective),
+                            });
+                        }
+                    } else if let Some(html) = vi.html_source.as_ref() {
+                        let plain = normalize_for_search(&strip_xml_tags_for_search(&html.html));
+                        if plain.contains(&q_effective) {
+                            matches.push(TextSearchMatch {
+                                stroke_key: key,
+                                page: page_for_bounds(&pages, stroke_bounds),
+                                bounds: stroke_bounds,
+                                snippet: build_search_snippet(&plain, &q_effective),
+                            });
+                        }
+                    } else if vi.svg_data.contains("<text") {
+                        let plain = normalize_for_search(&strip_xml_tags_for_search(&vi.svg_data));
+                        if plain.contains(&q_effective) {
+                            matches.push(TextSearchMatch {
+                                stroke_key: key,
+                                page: page_for_bounds(&pages, stroke_bounds),
+                                bounds: stroke_bounds,
+                                snippet: build_search_snippet(&plain, &q_effective),
+                            });
+                        }
+                    }
+                }
+                Stroke::BitmapImage(bi) => {
+                    if !bi.extracted_words.is_empty() {
+                        collect_word_matches(
+                            key,
+                            &bi.rectangle,
+                            &pages,
+                            &bi.extracted_words,
+                            &q_effective,
+                            &mut matches,
+                        );
+                    } else if let Some(txt) = bi.extracted_text.as_deref() {
+                        let txt_norm = normalize_for_search(txt);
+                        if txt.to_lowercase().contains(&q_lower) || txt_norm.contains(&q_effective) {
+                            matches.push(TextSearchMatch {
+                                stroke_key: key,
+                                page: page_for_bounds(&pages, stroke_bounds),
+                                bounds: stroke_bounds,
+                                snippet: build_search_snippet(&txt_norm, &q_effective),
+                            });
+                        }
+                    } else if let Some(html) = bi.html_source.as_ref() {
+                        let plain = normalize_for_search(&strip_xml_tags_for_search(&html.html));
+                        if plain.contains(&q_effective) {
+                            matches.push(TextSearchMatch {
+                                stroke_key: key,
+                                page: page_for_bounds(&pages, stroke_bounds),
+                                bounds: stroke_bounds,
+                                snippet: build_search_snippet(&plain, &q_effective),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        matches.sort_by(|a, b| {
+            a.page
+                .cmp(&b.page)
+                .then_with(|| a.bounds.mins[1].total_cmp(&b.bounds.mins[1]))
+                .then_with(|| a.bounds.mins[0].total_cmp(&b.bounds.mins[0]))
+        });
+        matches
+    }
+
+    /// Centers the camera viewport on `bounds`.
+    pub fn focus_bounds(&mut self, bounds: Aabb, parent_size: Option<Vector2>) -> WidgetFlags {
+        let zoom = self.camera.total_zoom();
+        let view_size = parent_size.unwrap_or_else(|| self.camera.size());
+        let offset = bounds.center() * zoom - view_size * 0.5;
+        let widget_flags = if self.document.config.layout == Layout::SemiInfinite {
+            self.camera_set_offset(offset)
+        } else {
+            self.camera_set_offset_expand(offset)
+        };
+        widget_flags | self.update_rendering_current_viewport()
+    }
+
+    /// Inserts a Markdown/LaTeX summary/TOC stroke at the beginning (page 1, shifting existing
+    /// content down) or as a new page at the end of the written document.
+    pub fn insert_summary_page(
+        &mut self,
+        markdown_text: &str,
+        at_beginning: bool,
+    ) -> anyhow::Result<WidgetFlags> {
+        use crate::strokes::Content;
+        use crate::strokes::textstroke::TextStroke;
+        use rnote_compose::shapes::Shapeable;
+
+        let content = markdown_text.trim();
+        if content.is_empty() {
+            anyhow::bail!("Summary text must not be empty");
+        }
+
+        let format_w = self.document.config.format.width().max(200.0);
+        let format_h = self.document.config.format.height().max(200.0);
+        let margin = 48.0;
+        let max_width = (format_w - 2.0 * margin).max(200.0);
+
+        let mut style = TextStyle::default();
+        style.font_size = 16.0;
+        style.markdown_enabled = true;
+        style.set_max_width(Some(max_width));
+        let bg = self.document.config.background.color;
+        let bg_luma = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
+        style.color = if bg_luma < 0.45 {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        };
+
+        let mut probe = TextStroke::new(content.to_string(), Vector2::ZERO, style.clone());
+        probe.update_geometry();
+        let text_h = probe.bounds().extents()[1];
+        let pages_needed = ((text_h + 2.0 * margin) / format_h).ceil().max(1.0) as usize;
+
+        let mut widget_flags = WidgetFlags::default();
+
+        if at_beginning {
+            let shift_y = pages_needed as f64 * format_h;
+            let all_keys = self.store.stroke_keys_unordered();
+            let existing_min_y = self
+                .store
+                .bounds_for_strokes(&all_keys)
+                .map(|b| b.mins[1]);
+            let insert_origin = if self.document.config.layout == Layout::Infinite
+                && existing_min_y.is_some_and(|min_y| min_y < 0.0)
+            {
+                let min_y = existing_min_y.unwrap_or(0.0);
+                Vector2::new(self.document.x + margin, min_y - shift_y + margin)
+            } else {
+                if !all_keys.is_empty() {
+                    self.store
+                        .translate_strokes(&all_keys, Vector2::new(0.0, shift_y));
+                    self.store
+                        .translate_strokes_images(&all_keys, Vector2::new(0.0, shift_y));
+                    self.store.update_geometry_for_strokes(&all_keys);
+                    widget_flags |= self.current_pen_update_state();
+                }
+                if self.document.config.layout == Layout::FixedSize {
+                    let add_count = if all_keys.is_empty() {
+                        pages_needed.saturating_sub(1)
+                    } else {
+                        pages_needed
+                    };
+                    for _ in 0..add_count {
+                        self.document.add_page_fixed_size();
+                    }
+                }
+                Vector2::new(margin, margin)
+            };
+            for bookmark in &mut self.document.bookmarks {
+                bookmark.page += pages_needed;
+            }
+            let stroke = TextStroke::new(content.to_string(), insert_origin, style);
+            let key = self.store.insert_stroke(Stroke::TextStroke(stroke), None);
+            self.store.update_geometry_for_stroke(key);
+            widget_flags |= self.doc_resize_autoexpand();
+            widget_flags |= self.record(Instant::now());
+            widget_flags |= self.go_to_page(1, None);
+        } else {
+            let rendered_keys = self.store.stroke_keys_as_rendered();
+            let insert_y = if let Some(bounds) = self.store.bounds_for_strokes(&rendered_keys) {
+                (bounds.maxs[1].max(0.0) / format_h).ceil() * format_h
+            } else {
+                0.0
+            };
+            if self.document.config.layout == Layout::FixedSize {
+                let target_h = insert_y + pages_needed as f64 * format_h;
+                while self.document.height + 1.0 < target_h {
+                    if !self.document.add_page_fixed_size() {
+                        break;
+                    }
+                }
+            }
+            let stroke = TextStroke::new(
+                content.to_string(),
+                Vector2::new(margin, insert_y + margin),
+                style,
+            );
+            let key = self.store.insert_stroke(Stroke::TextStroke(stroke), None);
+            self.store.update_geometry_for_stroke(key);
+            let stroke_bounds = self
+                .store
+                .get_stroke_ref(key)
+                .map(|s| s.bounds())
+                .unwrap_or_else(|| Aabb::new(Vector2::new(0.0, insert_y), Vector2::new(format_w, insert_y + format_h)));
+            widget_flags |= self.doc_resize_autoexpand();
+            widget_flags |= self.record(Instant::now());
+            widget_flags |= self.focus_bounds(stroke_bounds, None);
+        }
+
+        widget_flags |= self.update_rendering_current_viewport();
+        widget_flags.store_modified = true;
+        widget_flags.redraw = true;
+        widget_flags.resize = true;
+        widget_flags.refresh_ui = true;
+        Ok(widget_flags)
+    }
+}
+
+#[cfg(test)]
+mod navigation_bookmarks_tests {
+    use super::*;
+    use crate::strokes::TextStroke;
+    use rnote_compose::shapes::Shapeable;
+
+    #[test]
+    fn bookmarks_upsert_sort_remove_and_serde_default() {
+        let mut engine = Engine::default();
+        let _ = engine.set_bookmark(4, "  Klausur  ".to_string(), Some("#e01b24".to_string()));
+        let _ = engine.set_bookmark(2, "Grundlagen".to_string(), None);
+        let _ = engine.set_bookmark(4, "Klausurthemen".to_string(), Some("#3584e4".to_string()));
+
+        assert_eq!(engine.bookmarks().len(), 2);
+        assert_eq!(engine.bookmarks()[0].page, 2);
+        assert_eq!(engine.bookmarks()[0].title, "Grundlagen");
+        assert_eq!(engine.bookmarks()[1].page, 4);
+        assert_eq!(engine.bookmarks()[1].title, "Klausurthemen");
+        assert_eq!(engine.bookmarks()[1].color.as_deref(), Some("#3584e4"));
+
+        let _ = engine.remove_bookmark(2);
+        assert_eq!(engine.bookmarks().len(), 1);
+        assert_eq!(engine.bookmarks()[0].page, 4);
+
+        let val = ijson::to_value(&engine.document).expect("serialize doc");
+        let parsed: Document = ijson::from_value(&val).expect("deserialize doc");
+        assert_eq!(parsed.bookmarks, engine.document.bookmarks);
+
+        // Ensure old docs without `bookmarks` deserialize cleanly with default empty Vec.
+        let mut obj = val.as_object().expect("doc object").clone();
+        obj.remove("bookmarks");
+        let parsed_legacy: Document =
+            ijson::from_value(&ijson::IValue::from(obj)).expect("deserialize legacy doc");
+        assert!(parsed_legacy.bookmarks.is_empty());
+    }
+
+    #[test]
+    fn search_text_detailed_finds_sorted_matches_across_pages() {
+        let mut engine = Engine::default();
+        engine.document.config.layout = Layout::FixedSize;
+        let format_h = engine.document.config.format.height();
+        engine.document.height = format_h * 3.0;
+
+        let t_p3 = TextStroke::new(
+            "Der Satz des Pythagoras beschreibt Dreiecke.".to_string(),
+            Vector2::new(50.0, format_h * 2.0 + 100.0),
+            TextStyle::default(),
+        );
+        let t_p1 = TextStroke::new(
+            "Intro zu PYTHAGORAS und Trigonometrie".to_string(),
+            Vector2::new(50.0, 80.0),
+            TextStyle::default(),
+        );
+        let k3 = engine.store.insert_stroke(Stroke::TextStroke(t_p3), None);
+        let k1 = engine.store.insert_stroke(Stroke::TextStroke(t_p1), None);
+        engine.store.update_geometry_for_stroke(k3);
+        engine.store.update_geometry_for_stroke(k1);
+
+        let matches = engine.search_text_detailed("pythagoras");
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].page, 1);
+        assert_eq!(matches[1].page, 3);
+        assert!(matches[0].snippet.to_lowercase().contains("pythagoras"));
+    }
+
+    #[test]
+    fn insert_summary_page_at_beginning_and_end() {
+        let mut engine = Engine::default();
+        engine.document.config.layout = Layout::FixedSize;
+        let format_h = engine.document.config.format.height();
+
+        let existing = TextStroke::new(
+            "Bestehender Inhalt auf Seite 1".to_string(),
+            Vector2::new(60.0, 120.0),
+            TextStyle::default(),
+        );
+        let existing_key = engine.store.insert_stroke(Stroke::TextStroke(existing), None);
+        engine.store.update_geometry_for_stroke(existing_key);
+        let _ = engine.set_bookmark(1, "Alte Seite 1".to_string(), None);
+
+        let flags_front = engine
+            .insert_summary_page("# Inhaltsverzeichnis\n\n- Punkt A\n- Punkt B", true)
+            .expect("insert front");
+        assert!(flags_front.store_modified);
+
+        // Existing stroke and bookmark shifted down by 1 page.
+        let shifted_bounds = engine
+            .store
+            .get_stroke_ref(existing_key)
+            .expect("existing stroke")
+            .bounds();
+        assert!((shifted_bounds.mins[1] - (120.0 + format_h)).abs() < 1e-3);
+        assert_eq!(engine.bookmarks()[0].page, 2);
+
+        let flags_end = engine
+            .insert_summary_page("## Anhang\n\nAbschlussnotiz", false)
+            .expect("insert end");
+        assert!(flags_end.store_modified);
+        let appendix = engine.search_text_detailed("Abschlussnotiz");
+        assert_eq!(appendix.len(), 1);
+        assert_eq!(appendix[0].page, 3);
+    }
+
+    #[test]
+    fn search_text_detailed_matches_markdown_and_pdf_extracted_text() {
+        use crate::strokes::{BitmapImage, VectorImage};
+
+        let mut engine = Engine::default();
+        engine.document.config.layout = Layout::FixedSize;
+        let format_h = engine.document.config.format.height();
+        engine.document.height = format_h * 3.0;
+
+        let md = TextStroke::new(
+            "**Satz** des *Pythagoras* und $a^2+b^2=c^2$".to_string(),
+            Vector2::new(50.0, 80.0),
+            TextStyle::default(),
+        );
+        let k_md = engine.store.insert_stroke(Stroke::TextStroke(md), None);
+        engine.store.update_geometry_for_stroke(k_md);
+
+        let mut vi = VectorImage::default();
+        vi.rectangle = rnote_compose::shapes::Rectangle::from_half_extents(
+            Vector2::new(300.0, format_h + 200.0),
+            Vector2::new(200.0, 200.0),
+        );
+        vi.extracted_text = Some("Vorlesung Lineare Algebra: Eigenwerte und Matrix".to_string());
+        let k_vi = engine.store.insert_stroke(Stroke::VectorImage(vi), None);
+        engine.store.update_geometry_for_stroke(k_vi);
+
+        let mut bi = BitmapImage::default();
+        bi.rectangle = rnote_compose::shapes::Rectangle::from_half_extents(
+            Vector2::new(300.0, format_h * 2.0 + 200.0),
+            Vector2::new(200.0, 200.0),
+        );
+        bi.extracted_text = Some("Klausurhinweis: Matrix Inverse berechnen".to_string());
+        let k_bi = engine.store.insert_stroke(Stroke::BitmapImage(bi), None);
+        engine.store.update_geometry_for_stroke(k_bi);
+
+        let md_hits = engine.search_text_detailed("satz des pythagoras");
+        assert_eq!(md_hits.len(), 1);
+        assert_eq!(md_hits[0].page, 1);
+
+        let pdf_hits = engine.search_text_detailed("matrix");
+        assert_eq!(pdf_hits.len(), 2);
+        assert_eq!(pdf_hits[0].page, 2);
+        assert_eq!(pdf_hits[1].page, 3);
+    }
+
+    #[test]
+    fn search_text_detailed_multiline_and_bbox_word_highlights() {
+        use crate::engine::import::ExtractedWord;
+        use crate::strokes::BitmapImage;
+
+        let mut engine = Engine::default();
+        engine.document.config.layout = Layout::FixedSize;
+
+        let multiline = TextStroke::new(
+            "Erste Zeile mit Integral\nZweite Zeile ohne Treffer\nDritte Zeile: Integral gelöst"
+                .to_string(),
+            Vector2::new(50.0, 50.0),
+            TextStyle::default(),
+        );
+        let k_text = engine
+            .store
+            .insert_stroke(Stroke::TextStroke(multiline), None);
+        engine.store.update_geometry_for_stroke(k_text);
+
+        let text_hits = engine.search_text_detailed("integral");
+        assert_eq!(text_hits.len(), 2);
+        assert!(text_hits[1].bounds.mins[1] > text_hits[0].bounds.mins[1]);
+
+        let mut bi = BitmapImage::default();
+        bi.rectangle = rnote_compose::shapes::Rectangle::from_half_extents(
+            Vector2::new(400.0, 600.0),
+            Vector2::new(300.0, 400.0),
+        );
+        bi.extracted_text = Some("Definition der Eigenwerte und Basisvektoren".to_string());
+        bi.extracted_words = vec![
+            ExtractedWord {
+                text: "Definition".to_string(),
+                norm_bounds: [0.1, 0.1, 0.25, 0.14],
+            },
+            ExtractedWord {
+                text: "der".to_string(),
+                norm_bounds: [0.27, 0.1, 0.33, 0.14],
+            },
+            ExtractedWord {
+                text: "Eigenwerte".to_string(),
+                norm_bounds: [0.35, 0.1, 0.55, 0.14],
+            },
+            ExtractedWord {
+                text: "und".to_string(),
+                norm_bounds: [0.57, 0.1, 0.63, 0.14],
+            },
+            ExtractedWord {
+                text: "Basisvektoren".to_string(),
+                norm_bounds: [0.65, 0.1, 0.85, 0.14],
+            },
+        ];
+        let k_bi = engine.store.insert_stroke(Stroke::BitmapImage(bi), None);
+        engine.store.update_geometry_for_stroke(k_bi);
+
+        let phrase_hits = engine.search_text_detailed("der eigenwerte");
+        assert_eq!(phrase_hits.len(), 1);
+        // Word bounds cover only columns 0.27..0.55 (not full page width).
+        assert!(phrase_hits[0].bounds.extents()[0] < 300.0);
+    }
+
+    #[test]
+    fn build_search_snippet_handles_unicode_case_length_changes() {
+        let s1 = build_search_snippet("GROẞÜBUNG im Sommer", "übung");
+        assert!(s1.contains("ÜBUNG"));
+        let s2 = build_search_snippet("İİa", "a");
+        assert!(s2.contains('a'));
+    }
 }
 
 #[cfg(test)]
@@ -1214,5 +2156,46 @@ mod shape_hitbox_tests {
             engine.store.trashed(key).unwrap_or(false),
             "reloaded shape stroke was not erased"
         );
+    }
+
+    #[test]
+    fn sample_color_at_reads_stroke_and_background_colors() {
+        use crate::strokes::BitmapImage;
+        use rnote_compose::shapes::Rectangle;
+
+        let mut engine = Engine::default();
+        engine.document.config.background.color = Color {
+            r: 0.95,
+            g: 0.90,
+            b: 0.80,
+            a: 1.0,
+        };
+
+        // Empty spot samples background color.
+        let bg = engine
+            .sample_color_at(Vector2::new(50.0, 50.0))
+            .expect("background sample");
+        assert!((bg.r - 0.95).abs() < 0.03);
+        assert!((bg.g - 0.90).abs() < 0.03);
+        assert!((bg.b - 0.80).abs() < 0.03);
+
+        // Solid green BitmapImage (simulates PDF page / drawing).
+        let img = image::RgbaImage::from_pixel(40, 40, image::Rgba([30, 200, 70, 255]));
+        let mut bi = BitmapImage::from_image(
+            Image::from(image::DynamicImage::ImageRgba8(img)),
+            Vector2::new(100.0, 100.0),
+            crate::strokes::resize::ImageSizeOption::RespectOriginalSize,
+        );
+        bi.rectangle = Rectangle::from_half_extents(
+            Vector2::new(120.0, 120.0),
+            Vector2::new(20.0, 20.0),
+        );
+        let k = engine.store.insert_stroke(Stroke::BitmapImage(bi), None);
+        engine.store.update_geometry_for_stroke(k);
+
+        let fg = engine
+            .sample_color_at(Vector2::new(120.0, 120.0))
+            .expect("foreground sample");
+        assert!(fg.g > 0.7 && fg.r < 0.25 && fg.b < 0.4);
     }
 }

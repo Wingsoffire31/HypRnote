@@ -113,10 +113,15 @@ impl Selector {
                                     return None;
                                 };
                                 let hit_r = 10.0 / engine_view.camera.total_zoom().max(0.1);
-                                Self::shape_edit_handles(&ss.shape)
+                                Self::shape_edit_handles(&ss.shape, Some(ss.style.stroke_width()))
                                     .into_iter()
                                     .enumerate()
-                                    .find(|(_, pt)| (*pt - element.pos).length() <= hit_r)
+                                    .filter(|(_, pt)| (*pt - element.pos).length() <= hit_r)
+                                    .min_by(|(_, a), (_, b)| {
+                                        (*a - element.pos)
+                                            .length_squared()
+                                            .total_cmp(&(*b - element.pos).length_squared())
+                                    })
                                     .map(|(idx, _)| (key, idx))
                             })
                         {
@@ -214,6 +219,7 @@ impl Selector {
                             // clicking inside the selection bounds, triggering translation
                             *modify_state = ModifyState::Translate {
                                 start_pos: element.pos,
+                                start_bounds: *selection_bounds,
                                 current_pos: element.pos,
                                 snap_corner,
                             };
@@ -226,26 +232,61 @@ impl Selector {
                         }
                     }
                     ModifyState::Translate {
-                        start_pos: _,
+                        start_pos,
+                        start_bounds,
                         current_pos,
                         snap_corner,
                     } => {
-                        let snap_corner_pos = match snap_corner {
-                            SnapCorner::TopLeft => selection_bounds.mins,
-                            SnapCorner::TopRight => {
-                                Vector2::new(selection_bounds.maxs[0], selection_bounds.mins[1])
-                            }
-                            SnapCorner::BottomLeft => {
-                                Vector2::new(selection_bounds.mins[0], selection_bounds.maxs[1])
-                            }
-                            SnapCorner::BottomRight => selection_bounds.maxs,
+                        let raw_target_bounds =
+                            start_bounds.translate(element.pos - *start_pos);
+                        let (snap_delta, guides) =
+                            if modifier_keys.contains(&ModifierKey::KeyboardAlt) {
+                                (Vector2::ZERO, Vec::new())
+                            } else {
+                                let threshold = 8.0 / engine_view.camera.total_zoom().max(0.1);
+                                crate::snap::snap_translation_to_store(
+                                    engine_view.store,
+                                    selection,
+                                    raw_target_bounds,
+                                    engine_view.camera.viewport(),
+                                    threshold,
+                                )
+                            };
+
+                        let has_x_guide =
+                            guides.iter().any(|g| (g.start.x - g.end.x).abs() < 1e-6);
+                        let has_y_guide =
+                            guides.iter().any(|g| (g.start.y - g.end.y).abs() < 1e-6);
+                        let target_bounds = if has_x_guide && has_y_guide {
+                            raw_target_bounds.translate(snap_delta)
+                        } else {
+                            let snap_corner_pos = match snap_corner {
+                                SnapCorner::TopLeft => raw_target_bounds.mins,
+                                SnapCorner::TopRight => {
+                                    Vector2::new(raw_target_bounds.maxs[0], raw_target_bounds.mins[1])
+                                }
+                                SnapCorner::BottomLeft => {
+                                    Vector2::new(raw_target_bounds.mins[0], raw_target_bounds.maxs[1])
+                                }
+                                SnapCorner::BottomRight => raw_target_bounds.maxs,
+                            };
+                            let doc_snap = engine_view
+                                .document
+                                .snap_position(snap_corner_pos, engine_view.config)
+                                - snap_corner_pos;
+                            let effective_delta = Vector2::new(
+                                if has_x_guide { snap_delta.x } else { doc_snap.x },
+                                if has_y_guide { snap_delta.y } else { doc_snap.y },
+                            );
+                            raw_target_bounds.translate(effective_delta)
                         };
 
-                        let offset = engine_view.document.snap_position(
-                            snap_corner_pos + (element.pos - *current_pos),
-                            engine_view.config,
-                        ) - snap_corner_pos;
+                        if self.alignment_guides != guides {
+                            self.alignment_guides = guides;
+                            widget_flags.redraw = true;
+                        }
 
+                        let offset = target_bounds.mins - selection_bounds.mins;
                         if offset.length()
                             > Self::TRANSLATE_OFFSET_THRESHOLD / engine_view.camera.total_zoom()
                         {
@@ -255,7 +296,7 @@ impl Selector {
                                 .store
                                 .translate_strokes_images(selection, offset);
                             *selection_bounds = selection_bounds.translate(offset);
-                            *current_pos += offset;
+                            *current_pos = element.pos;
                         }
 
                         // possibly nudge camera
@@ -607,6 +648,10 @@ impl Selector {
                     _ => {}
                 }
 
+                if !self.alignment_guides.is_empty() {
+                    self.alignment_guides.clear();
+                    widget_flags.redraw = true;
+                }
                 *modify_state = ModifyState::Idle;
 
                 EventResult {
@@ -656,7 +701,11 @@ impl Selector {
                     );
                     widget_flags |= engine_view.store.record(Instant::now());
                     widget_flags.redraw = true;
-                    *modify_state = ModifyState::Idle;
+                    if !self.alignment_guides.is_empty() {
+                    self.alignment_guides.clear();
+                    widget_flags.redraw = true;
+                }
+                *modify_state = ModifyState::Idle;
                 }
 
                 EventResult {
@@ -679,6 +728,7 @@ impl Selector {
     ) -> (EventResult<PenProgress>, WidgetFlags) {
         let mut widget_flags = WidgetFlags::default();
         self.pos = None;
+        self.alignment_guides.clear();
 
         let event_result = match &mut self.state {
             SelectorState::Idle => match keyboard_key {
@@ -818,6 +868,7 @@ impl Selector {
     ) -> (EventResult<PenProgress>, WidgetFlags) {
         let widget_flags = WidgetFlags::default();
         self.pos = None;
+        self.alignment_guides.clear();
 
         let event_result = match &mut self.state {
             SelectorState::Idle => EventResult {
@@ -847,6 +898,7 @@ impl Selector {
     ) -> (EventResult<PenProgress>, WidgetFlags) {
         let mut widget_flags = WidgetFlags::default();
         self.pos = None;
+        self.alignment_guides.clear();
 
         let event_result = match &mut self.state {
             SelectorState::Idle => EventResult {

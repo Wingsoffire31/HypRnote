@@ -41,6 +41,56 @@
                       </object>
                     </child>
                     <child>
+                      <object class="GtkRevealer" id="search_revealer">
+                        <property name="transition-type">slide-down</property>
+                        <property name="reveal-child">false</property>
+                        <property name="visible">false</property>
+                        <child>
+                          <object class="GtkBox">
+                            <property name="orientation">horizontal</property>
+                            <property name="spacing">6</property>
+                            <property name="margin-start">12</property>
+                            <property name="margin-end">12</property>
+                            <property name="margin-top">6</property>
+                            <property name="margin-bottom">6</property>
+                            <child>
+                              <object class="GtkSearchEntry" id="search_entry">
+                                <property name="hexpand">true</property>
+                                <property name="placeholder-text">Text im Dokument suchen…</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkLabel" id="search_count_label">
+                                <property name="label">0 / 0</property>
+                                <style>
+                                  <class name="dim-label" />
+                                  <class name="caption" />
+                                </style>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="search_prev_button">
+                                <property name="icon-name">go-up-symbolic</property>
+                                <property name="tooltip-text">Vorheriger Treffer (Shift+Enter)</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="search_next_button">
+                                <property name="icon-name">go-down-symbolic</property>
+                                <property name="tooltip-text">Nächster Treffer (Enter)</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="search_close_button">
+                                <property name="icon-name">window-close-symbolic</property>
+                                <property name="tooltip-text">Suche schließen (Esc)</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <child>
                       <object class="GtkBox">
                         <property name="orientation">horizontal</property>
                         <property name="hexpand">true</property>

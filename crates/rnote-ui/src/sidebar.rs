@@ -1,5 +1,6 @@
 // Imports
-use crate::{RnAppMenu, RnAppWindow, RnSettingsPanel, RnWorkspaceBrowser};
+use crate::{RnAppMenu, RnAppWindow, RnPagesPanel, RnSettingsPanel, RnWorkspaceBrowser};
+use gettextrs::gettext;
 use gtk4::{
     Button, CompositeTemplate, Widget, glib, glib::clone, prelude::*, subclass::prelude::*,
 };
@@ -24,6 +25,7 @@ mod imp {
         pub(crate) workspacebrowser: TemplateChild<RnWorkspaceBrowser>,
         #[template_child]
         pub(crate) settings_panel: TemplateChild<RnSettingsPanel>,
+        pub(crate) pages_panel: RnPagesPanel,
     }
 
     #[glib::object_subclass]
@@ -44,6 +46,12 @@ mod imp {
     impl ObjectImpl for RnSidebar {
         fn constructed(&self) {
             self.parent_constructed();
+            self.sidebar_stack.add_titled_with_icon(
+                &self.pages_panel,
+                Some("pages_page"),
+                &gettext("Pages"),
+                "view-paged-symbolic",
+            );
         }
 
         fn dispose(&self) {
@@ -102,12 +110,27 @@ impl RnSidebar {
         self.imp().settings_panel.get()
     }
 
+    pub(crate) fn pages_panel(&self) -> RnPagesPanel {
+        self.imp().pages_panel.clone()
+    }
+
     pub(crate) fn init(&self, appwindow: &RnAppWindow) {
         let imp = self.imp();
 
         imp.appmenu.get().init(appwindow);
         imp.workspacebrowser.get().init(appwindow);
         imp.settings_panel.get().init(appwindow);
+        imp.pages_panel.init(appwindow);
+
+        imp.sidebar_stack.connect_visible_child_name_notify(clone!(
+            #[weak(rename_to = sidebar)]
+            self,
+            move |stack| {
+                if stack.visible_child_name().as_deref() == Some("pages_page") {
+                    sidebar.pages_panel().refresh();
+                }
+            }
+        ));
 
         imp.left_close_button.connect_clicked(clone!(
             #[weak]

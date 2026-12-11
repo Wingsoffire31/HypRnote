@@ -41,6 +41,9 @@ pub(crate) struct RnAppWindow {
     pub(crate) save_in_progress: Cell<bool>,
     pub(crate) save_in_progress_toast: RefCell<Option<adw::Toast>>,
     pub(crate) close_in_progress: Cell<bool>,
+    pub(crate) search_matches: RefCell<Vec<rnote_engine::engine::TextSearchMatch>>,
+    pub(crate) search_match_idx: Cell<usize>,
+    pub(crate) last_search_query: RefCell<String>,
 
     #[template_child]
     pub(crate) overview: TemplateChild<adw::TabOverview>,
@@ -52,6 +55,18 @@ pub(crate) struct RnAppWindow {
     pub(crate) sidebar: TemplateChild<RnSidebar>,
     #[template_child]
     pub(crate) tabbar: TemplateChild<adw::TabBar>,
+    #[template_child]
+    pub(crate) search_revealer: TemplateChild<gtk4::Revealer>,
+    #[template_child]
+    pub(crate) search_entry: TemplateChild<gtk4::SearchEntry>,
+    #[template_child]
+    pub(crate) search_count_label: TemplateChild<gtk4::Label>,
+    #[template_child]
+    pub(crate) search_prev_button: TemplateChild<gtk4::Button>,
+    #[template_child]
+    pub(crate) search_next_button: TemplateChild<gtk4::Button>,
+    #[template_child]
+    pub(crate) search_close_button: TemplateChild<gtk4::Button>,
     #[template_child]
     pub(crate) overlays: TemplateChild<RnOverlays>,
     #[template_child]
@@ -87,12 +102,21 @@ impl Default for RnAppWindow {
             save_in_progress: Cell::new(false),
             save_in_progress_toast: RefCell::new(None),
             close_in_progress: Cell::new(false),
+            search_matches: RefCell::new(Vec::new()),
+            search_match_idx: Cell::new(0),
+            last_search_query: RefCell::new(String::new()),
 
             overview: TemplateChild::<adw::TabOverview>::default(),
             main_header: TemplateChild::<RnMainHeader>::default(),
             split_view: TemplateChild::<adw::OverlaySplitView>::default(),
             sidebar: TemplateChild::<RnSidebar>::default(),
             tabbar: TemplateChild::<adw::TabBar>::default(),
+            search_revealer: TemplateChild::<gtk4::Revealer>::default(),
+            search_entry: TemplateChild::<gtk4::SearchEntry>::default(),
+            search_count_label: TemplateChild::<gtk4::Label>::default(),
+            search_prev_button: TemplateChild::<gtk4::Button>::default(),
+            search_next_button: TemplateChild::<gtk4::Button>::default(),
+            search_close_button: TemplateChild::<gtk4::Button>::default(),
             overlays: TemplateChild::<RnOverlays>::default(),
             ai_chat_revealer: TemplateChild::<gtk4::Revealer>::default(),
             ai_chat_panel: TemplateChild::<RnAiChatPanel>::default(),

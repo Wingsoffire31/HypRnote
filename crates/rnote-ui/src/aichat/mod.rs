@@ -2,10 +2,10 @@ use crate::appwindow::RnAppWindow;
 use adw::prelude::*;
 use gettextrs::gettext;
 use gtk4::{
-    Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, EventControllerKey, InputPurpose,
-    Label, Orientation, PasswordEntry, PolicyType, Revealer, RevealerTransitionType,
-    ScrolledWindow, Separator, StringList, TextView, ToggleButton, WrapMode, gdk, glib,
-    glib::clone, subclass::prelude::*,
+    Align, Box as GtkBox, Button, CheckButton, ContentFit, DropDown, Entry, EventControllerKey,
+    FlowBox, InputPurpose, Label, Orientation, PasswordEntry, Picture, PolicyType, Revealer,
+    RevealerTransitionType, ScrolledWindow, SelectionMode, Separator, StringList, TextView,
+    ToggleButton, WrapMode, gdk, glib, glib::clone, subclass::prelude::*,
 };
 use image::{GenericImageView, imageops::FilterType, ImageFormat};
 use serde::{Deserialize, Serialize};
@@ -296,7 +296,6 @@ pub(crate) fn save_config_to(path: &Path, cfg: &AiChatConfig) -> anyhow::Result<
         }
         let mut file = options.open(&temporary)?;
         file.write_all(json.as_bytes())?;
-        file.sync_all()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -615,19 +614,41 @@ fn post_openrouter_chat_http(
         .spawn()
         .map_err(|e| ChatRequestError::Retryable(format!("Failed to start curl: {e}")))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(payload_bytes)
-            .map_err(|e| ChatRequestError::Retryable(format!("Failed to write request: {e}")))?;
-    }
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(payload_bytes) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(ChatRequestError::Retryable(format!(
+                "Failed to write request: {e}"
+            )));
+        }
+    }
 
     let status = loop {
         if cancel_flag.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
             return Err(ChatRequestError::Cancelled);
         }
         match child.try_wait() {
@@ -635,19 +656,16 @@ fn post_openrouter_chat_http(
             Ok(None) => std::thread::sleep(Duration::from_millis(120)),
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 return Err(ChatRequestError::Retryable(format!("curl wait error: {e}")));
             }
         }
     };
 
-    let mut stdout_buf = Vec::new();
-    if let Some(ref mut out) = stdout_pipe {
-        let _ = out.read_to_end(&mut stdout_buf);
-    }
-    let mut stderr_buf = Vec::new();
-    if let Some(ref mut err) = stderr_pipe {
-        let _ = err.read_to_end(&mut stderr_buf);
-    }
+    let stdout_buf = stdout_handle.join().unwrap_or_default();
+    let stderr_buf = stderr_handle.join().unwrap_or_default();
 
     if !status.success() {
         let err = String::from_utf8_lossy(&stderr_buf);
@@ -716,6 +734,14 @@ fn send_chat_completion_http(
     post_openrouter_chat_http(api_key, &payload_bytes, "180", cancel_flag)
 }
 
+/// Compresses and base64-encodes a selection PNG crop off the main thread.
+pub(crate) fn prepare_selection_image(png_bytes: Vec<u8>) -> Option<(String, Vec<u8>)> {
+    use base64::Engine as _;
+    let compacted = compact_page_image_with_max(png_bytes, 1600, false)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&compacted);
+    Some((b64, compacted))
+}
+
 /// Rough capability check: page image inspection requires a vision-capable model.
 fn is_vision_model(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
@@ -744,6 +770,8 @@ mod imp {
         pub(crate) history: RefCell<Vec<serde_json::Value>>,
         /// Page images rendered by tools, consumed exactly once by the next request.
         pub(crate) pending_images: RefCell<Vec<(usize, f64, String)>>,
+        /// Optional Lasso/selection crop PNG `(base64, raw_png_bytes)` attached by the user.
+        pub(crate) attached_selection_image: RefCell<Option<(String, Vec<u8>)>>,
         pub(crate) busy: Cell<bool>,
         pub(crate) generation: Cell<u64>,
         pub(crate) cancel_flag: RefCell<Option<Arc<AtomicBool>>>,
@@ -751,14 +779,22 @@ mod imp {
         pub(crate) syncing_model: Cell<bool>,
 
         pub(crate) settings_revealer: Revealer,
+        pub(crate) summary_revealer: Revealer,
+        pub(crate) summary_toggle: ToggleButton,
+        pub(crate) summary_toc_btn: Button,
         pub(crate) page_entry: Entry,
         pub(crate) page_total_label: Label,
+        pub(crate) summary_from_entry: Entry,
+        pub(crate) summary_to_entry: Entry,
         pub(crate) api_key_entry: PasswordEntry,
         pub(crate) include_context_check: CheckButton,
         pub(crate) model_dropdown: DropDown,
         pub(crate) refresh_models_btn: Button,
         pub(crate) messages_box: GtkBox,
         pub(crate) messages_scroller: ScrolledWindow,
+        pub(crate) attachment_box: GtkBox,
+        pub(crate) attachment_picture: Picture,
+        pub(crate) lasso_preset_buttons: RefCell<Vec<Button>>,
         pub(crate) input_view: TextView,
         pub(crate) send_btn: Button,
         pub(crate) stop_btn: Button,
@@ -772,6 +808,7 @@ mod imp {
                 config: RefCell::new(AiChatConfig::default()),
                 history: RefCell::new(Vec::new()),
                 pending_images: RefCell::new(Vec::new()),
+                attached_selection_image: RefCell::new(None),
                 busy: Cell::new(false),
                 generation: Cell::new(0),
                 cancel_flag: RefCell::new(None),
@@ -779,14 +816,22 @@ mod imp {
                 syncing_model: Cell::new(false),
 
                 settings_revealer: Revealer::new(),
+                summary_revealer: Revealer::new(),
+                summary_toggle: ToggleButton::with_label("Inhalt / Zusammenfassung ▾"),
+                summary_toc_btn: Button::with_label("Erstellen"),
                 page_entry: Entry::new(),
                 page_total_label: Label::new(Some("/ 1")),
+                summary_from_entry: Entry::new(),
+                summary_to_entry: Entry::new(),
                 api_key_entry: PasswordEntry::new(),
                 include_context_check: CheckButton::with_label(&gettext("Include note context")),
                 model_dropdown: DropDown::new(None::<StringList>, None::<gtk4::Expression>),
                 refresh_models_btn: Button::from_icon_name("view-refresh-symbolic"),
                 messages_box: GtkBox::new(Orientation::Vertical, 8),
                 messages_scroller: ScrolledWindow::new(),
+                attachment_box: GtkBox::new(Orientation::Vertical, 4),
+                attachment_picture: Picture::new(),
+                lasso_preset_buttons: RefCell::new(Vec::new()),
                 input_view: TextView::new(),
                 send_btn: Button::with_label(&gettext("Send")),
                 stop_btn: Button::with_label(&gettext("Stop")),
@@ -930,6 +975,72 @@ impl RnAiChatPanel {
         model_row.append(&imp.refresh_models_btn);
         self.append(&model_row);
 
+        // Collapsible Summary / TOC section with Von–Bis page range
+        let summary_toggle = &imp.summary_toggle;
+        summary_toggle.set_margin_start(10);
+        summary_toggle.set_margin_end(10);
+        summary_toggle.set_margin_bottom(4);
+        summary_toggle.add_css_class("flat");
+        summary_toggle.set_tooltip_text(Some(
+            "Inhaltsverzeichnis / Zusammenfassung für einen Seitenbereich ein- oder ausklappen",
+        ));
+        summary_toggle.connect_toggled(|btn| {
+            btn.set_label(if btn.is_active() {
+                "Inhalt / Zusammenfassung ▴"
+            } else {
+                "Inhalt / Zusammenfassung ▾"
+            });
+        });
+        self.append(summary_toggle);
+
+        let quick_row = GtkBox::new(Orientation::Horizontal, 4);
+        quick_row.set_margin_start(10);
+        quick_row.set_margin_end(10);
+        quick_row.set_margin_bottom(6);
+
+        let range_lbl = Label::new(Some("Seiten:"));
+        range_lbl.add_css_class("caption");
+
+        imp.summary_from_entry.set_width_chars(3);
+        imp.summary_from_entry.set_max_width_chars(4);
+        imp.summary_from_entry.set_placeholder_text(Some("Von"));
+        imp.summary_from_entry.set_input_purpose(InputPurpose::Digits);
+        gtk4::prelude::EditableExt::set_alignment(&imp.summary_from_entry, 0.5);
+
+        let dash_lbl = Label::new(Some("–"));
+        dash_lbl.add_css_class("dim-label");
+
+        imp.summary_to_entry.set_width_chars(3);
+        imp.summary_to_entry.set_max_width_chars(4);
+        imp.summary_to_entry.set_placeholder_text(Some("Bis"));
+        imp.summary_to_entry.set_input_purpose(InputPurpose::Digits);
+        gtk4::prelude::EditableExt::set_alignment(&imp.summary_to_entry, 0.5);
+
+        let summary_toc_btn = &imp.summary_toc_btn;
+        summary_toc_btn.set_hexpand(true);
+        summary_toc_btn.add_css_class("suggested-action");
+        summary_toc_btn.set_tooltip_text(Some(
+            "Erstellt ein Inhaltsverzeichnis / eine Zusammenfassung für den angegebenen Seitenbereich (leer = ganzes Heft)",
+        ));
+
+        quick_row.append(&range_lbl);
+        quick_row.append(&imp.summary_from_entry);
+        quick_row.append(&dash_lbl);
+        quick_row.append(&imp.summary_to_entry);
+        quick_row.append(summary_toc_btn);
+
+        imp.summary_revealer
+            .set_transition_type(RevealerTransitionType::SlideDown);
+        imp.summary_revealer.set_reveal_child(false);
+        imp.summary_revealer.set_child(Some(&quick_row));
+        self.append(&imp.summary_revealer);
+
+        summary_toggle
+            .bind_property("active", &imp.summary_revealer, "reveal-child")
+            .bidirectional()
+            .sync_create()
+            .build();
+
         self.append(&Separator::new(Orientation::Horizontal));
 
         // Transcript scroller
@@ -945,6 +1056,196 @@ impl RnAiChatPanel {
         self.append(&imp.messages_scroller);
 
         self.append(&Separator::new(Orientation::Horizontal));
+
+        // Optional Lasso selection crop attachment banner
+        imp.attachment_box.set_visible(false);
+        imp.attachment_box.set_margin_top(6);
+        imp.attachment_box.set_margin_start(10);
+        imp.attachment_box.set_margin_end(10);
+        imp.attachment_box.add_css_class("card");
+
+        let att_header = GtkBox::new(Orientation::Horizontal, 6);
+        att_header.set_margin_top(6);
+        att_header.set_margin_start(8);
+        att_header.set_margin_end(6);
+
+        imp.attachment_picture.set_content_fit(ContentFit::Contain);
+        imp.attachment_picture.set_can_shrink(true);
+        imp.attachment_picture.set_size_request(56, 42);
+
+        let att_label = Label::new(Some("Auswahl angehängt"));
+        att_label.set_xalign(0.0);
+        att_label.set_hexpand(true);
+        att_label.add_css_class("caption");
+        att_label.add_css_class("heading");
+
+        let att_remove_btn = Button::from_icon_name("window-close-symbolic");
+        att_remove_btn.set_tooltip_text(Some("Angehängte Auswahl entfernen"));
+        att_remove_btn.add_css_class("flat");
+
+        att_header.append(&imp.attachment_picture);
+        att_header.append(&att_label);
+        att_header.append(&att_remove_btn);
+        imp.attachment_box.append(&att_header);
+
+        let att_actions = FlowBox::new();
+        att_actions.set_selection_mode(SelectionMode::None);
+        att_actions.set_max_children_per_line(2);
+        att_actions.set_column_spacing(4);
+        att_actions.set_row_spacing(4);
+        att_actions.set_margin_start(6);
+        att_actions.set_margin_end(6);
+        att_actions.set_margin_bottom(6);
+        imp.lasso_preset_buttons.borrow_mut().clear();
+        for (btn_label, preset_prompt) in [
+            ("Erklären", "Erkläre mir den markierten Ausschnitt Schritt für Schritt."),
+            ("Prüfen", "Prüfe meinen Rechenweg / Inhalt im markierten Ausschnitt auf Fehler."),
+            ("Zusammenfassen", "Fasse den markierten Ausschnitt kurz und strukturiert zusammen."),
+            ("HTML-Animation", "Erstelle zu diesem markierten Ausschnitt eine passende HTML-Animation."),
+        ] {
+            let qbtn = Button::with_label(btn_label);
+            qbtn.add_css_class("pill");
+            qbtn.connect_clicked(clone!(
+                #[weak(rename_to = panel)]
+                self,
+                move |_| {
+                    panel.send_prompt_text(preset_prompt.to_string());
+                }
+            ));
+            imp.lasso_preset_buttons.borrow_mut().push(qbtn.clone());
+            att_actions.insert(&qbtn, -1);
+        }
+        imp.attachment_box.append(&att_actions);
+        self.append(&imp.attachment_box);
+
+        att_remove_btn.connect_clicked(clone!(
+            #[weak(rename_to = panel)]
+            self,
+            move |_| {
+                panel.clear_selection_attachment();
+            }
+        ));
+
+        summary_toc_btn.connect_clicked(clone!(
+            #[weak(rename_to = panel)]
+            self,
+            move |_| {
+                let imp = panel.imp();
+                let parse_page_opt = |raw: &str| -> Result<Option<usize>, &'static str> {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Ok(None);
+                    }
+                    match trimmed.parse::<usize>() {
+                        Ok(n) if n >= 1 => Ok(Some(n)),
+                        _ => Err("Ungültige Seitenzahl — bitte nur ganze Zahlen ab 1 eingeben."),
+                    }
+                };
+                let from_opt = match parse_page_opt(&imp.summary_from_entry.text()) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        panel.set_status(msg);
+                        return;
+                    }
+                };
+                let to_opt = match parse_page_opt(&imp.summary_to_entry.text()) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        panel.set_status(msg);
+                        return;
+                    }
+                };
+
+                let Some(canvas) = imp.appwindow.upgrade().and_then(|w| w.active_tab_canvas()) else {
+                    panel.set_status("Kein aktives Dokument gefunden.");
+                    return;
+                };
+                let Ok(engine) = canvas.try_engine_ref() else {
+                    panel.set_status("Dokument ist gerade beschäftigt — bitte erneut versuchen.");
+                    return;
+                };
+                let nav_pages = engine.navigation_pages_bounds();
+                let all_pages = rnote_engine::page_html::page_bounds_list(&engine);
+                drop(engine);
+
+                let total_pages = nav_pages.len().max(1);
+                let (start, end) = match (from_opt, to_opt) {
+                    (Some(a), Some(b)) => {
+                        if a > b {
+                            panel.set_status("Startseite („Von“) darf nicht größer als Endseite („Bis“) sein.");
+                            return;
+                        }
+                        if b > total_pages {
+                            panel.set_status(&format!(
+                                "Seitenbereich {a}–{b} überschreitet die vorhandene Seitenzahl ({total_pages})."
+                            ));
+                            return;
+                        }
+                        (Some(a), Some(b))
+                    }
+                    (Some(a), None) => {
+                        if a > total_pages {
+                            panel.set_status(&format!(
+                                "Seite {a} existiert nicht (Dokument hat {total_pages} Seiten)."
+                            ));
+                            return;
+                        }
+                        (Some(a), Some(total_pages))
+                    }
+                    (None, Some(b)) => {
+                        if b > total_pages {
+                            panel.set_status(&format!(
+                                "Seite {b} existiert nicht (Dokument hat {total_pages} Seiten)."
+                            ));
+                            return;
+                        }
+                        (Some(1), Some(b))
+                    }
+                    (None, None) => (None, None),
+                };
+
+                let map_page = |page_num: usize| -> String {
+                    let idx = nav_pages
+                        .get(page_num - 1)
+                        .and_then(|target| {
+                            let c = target.center();
+                            all_pages
+                                .iter()
+                                .enumerate()
+                                .min_by(|(_, a), (_, b)| {
+                                    (a.center() - c)
+                                        .length_squared()
+                                        .total_cmp(&(b.center() - c).length_squared())
+                                })
+                                .map(|(i, _)| i)
+                        })
+                        .unwrap_or(page_num - 1);
+                    idx.to_string()
+                };
+
+                let prompt = if let (Some(s), Some(e)) = (start, end) {
+                    let mapped: Vec<String> = (s..=e).map(map_page).collect();
+                    if s == e {
+                        format!(
+                            "Erstelle ein strukturiertes Inhaltsverzeichnis und eine kompakte Zusammenfassung (als sauberes Markdown mit Überschriften, Stichpunkten und wichtigen Formeln) AUSSCHLIESSLICH für Seite {s} (0-basierter `page_index`: {}). Rendere KEINE anderen Seiten.",
+                            mapped[0]
+                        )
+                    } else {
+                        format!(
+                            "Erstelle ein strukturiertes Inhaltsverzeichnis und eine kompakte Zusammenfassung (als sauberes Markdown mit Überschriften, Stichpunkten und wichtigen Formeln) AUSSCHLIESSLICH für die Seiten {s} bis {e} (0-basierte `page_index`: {}). Rendere und lies KEINE anderen Seiten außerhalb dieses Bereichs.",
+                            mapped.join(", ")
+                        )
+                    }
+                } else {
+                    let mapped: Vec<String> = (1..=total_pages).map(map_page).collect();
+                    format!(
+                        "Erstelle ein strukturiertes Inhaltsverzeichnis und eine kompakte Zusammenfassung (als sauberes Markdown mit Überschriften, Stichpunkten und wichtigen Formeln) zu allen geschriebenen Seiten dieses Hefts (0-basierte `page_index`: {}).",
+                        mapped.join(", ")
+                    )
+                };
+                panel.send_prompt_text(prompt);
+            }
+        ));
 
         // Status label
         imp.status_label.set_xalign(0.0);
@@ -1173,8 +1474,23 @@ impl RnAiChatPanel {
     }
 
     fn append_bubble(&self, role: &str, text: &str, is_tool: bool) {
+        self.append_bubble_full(role, text, is_tool, false, None);
+    }
+
+    fn append_assistant_bubble(&self, role: &str, text: &str) {
+        self.append_bubble_full(role, text, false, true, None);
+    }
+
+    fn append_bubble_full(
+        &self,
+        role: &str,
+        text: &str,
+        is_tool: bool,
+        is_assistant: bool,
+        attachment_png: Option<&[u8]>,
+    ) {
         let imp = self.imp();
-        let card = GtkBox::new(Orientation::Vertical, 2);
+        let card = GtkBox::new(Orientation::Vertical, 4);
         card.set_margin_bottom(4);
 
         let role_lbl = Label::new(Some(role));
@@ -1184,6 +1500,17 @@ impl RnAiChatPanel {
             role_lbl.add_css_class("dim-label");
         }
         card.append(&role_lbl);
+
+        if let Some(png_bytes) = attachment_png
+            && let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from(png_bytes))
+        {
+            let pic = Picture::for_paintable(&texture);
+            pic.set_content_fit(ContentFit::Contain);
+            pic.set_can_shrink(true);
+            pic.set_size_request(180, 110);
+            pic.set_halign(Align::Start);
+            card.append(&pic);
+        }
 
         if !text.is_empty() {
             let body = Label::new(Some(text));
@@ -1198,6 +1525,27 @@ impl RnAiChatPanel {
             card.append(&body);
         }
 
+        if is_assistant && (text.trim().len() >= 120 || text.contains('\n')) {
+            let action_row = GtkBox::new(Orientation::Horizontal, 6);
+            action_row.set_margin_top(2);
+
+            for (label, at_beginning) in [("Am Anfang einfügen", true), ("Am Ende einfügen", false)]
+            {
+                let insert_btn = Button::with_label(label);
+                insert_btn.add_css_class("pill");
+                let text_owned = text.to_string();
+                insert_btn.connect_clicked(clone!(
+                    #[weak(rename_to = panel)]
+                    self,
+                    move |_| {
+                        panel.insert_markdown_as_page(&text_owned, at_beginning);
+                    }
+                ));
+                action_row.append(&insert_btn);
+            }
+            card.append(&action_row);
+        }
+
         imp.messages_box.append(&card);
 
         let scroller = imp.messages_scroller.clone();
@@ -1207,11 +1555,83 @@ impl RnAiChatPanel {
         });
     }
 
+    pub(crate) fn attach_prepared_selection_image(&self, b64: String, compacted: Vec<u8>) {
+        if let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from(&compacted)) {
+            self.imp().attachment_picture.set_paintable(Some(&texture));
+        }
+        *self.imp().attached_selection_image.borrow_mut() = Some((b64, compacted));
+        self.imp().attachment_box.set_visible(true);
+        if !is_vision_model(&self.imp().config.borrow().model) {
+            self.set_status("Hinweis: Aktuelles Modell ist ggf. ohne Vision — für Bildanalyse z. B. VL/Gemini/GPT-4o wählen.");
+        }
+        self.imp().input_view.grab_focus();
+    }
+
+    fn clear_selection_attachment(&self) {
+        let imp = self.imp();
+        imp.attached_selection_image.borrow_mut().take();
+        imp.attachment_picture.set_paintable(None::<&gdk::Texture>);
+        imp.attachment_box.set_visible(false);
+    }
+
+    fn insert_markdown_as_page(&self, text: &str, at_beginning: bool) {
+        let Some(appwindow) = self.imp().appwindow.upgrade() else {
+            return;
+        };
+        let Some(canvas) = appwindow.active_tab_canvas() else {
+            appwindow
+                .overlays()
+                .dispatch_toast_error("Kein aktives Dokument zum Einfügen gefunden.");
+            return;
+        };
+        let insert_res = match canvas.try_engine_mut() {
+            Ok(mut engine) => engine.insert_summary_page(text, at_beginning),
+            Err(_) => {
+                appwindow
+                    .overlays()
+                    .dispatch_toast_error("Dokument ist gerade beschäftigt — bitte erneut versuchen.");
+                return;
+            }
+        };
+        match insert_res {
+            Ok(widget_flags) => {
+                appwindow.handle_widget_flags(widget_flags, &canvas);
+                if appwindow.split_view().shows_sidebar()
+                    && appwindow
+                        .sidebar()
+                        .sidebar_stack()
+                        .visible_child_name()
+                        .as_deref()
+                        == Some("pages_page")
+                {
+                    appwindow.sidebar().pages_panel().refresh();
+                }
+                appwindow.overlays().dispatch_toast_text(
+                    if at_beginning {
+                        "Als Seite am Anfang eingefügt"
+                    } else {
+                        "Als Seite am Ende eingefügt"
+                    },
+                    crate::overlays::TEXT_TOAST_TIMEOUT_DEFAULT,
+                );
+            }
+            Err(e) => {
+                appwindow
+                    .overlays()
+                    .dispatch_toast_error(&format!("Einfügen fehlgeschlagen: {e}"));
+            }
+        }
+    }
+
     fn set_busy_ui(&self, busy: bool) {
         let imp = self.imp();
         imp.busy.set(busy);
         imp.send_btn.set_sensitive(!busy);
         imp.send_btn.set_visible(!busy);
+        imp.summary_toc_btn.set_sensitive(!busy);
+        for btn in imp.lasso_preset_buttons.borrow().iter() {
+            btn.set_sensitive(!busy);
+        }
         imp.stop_btn.set_visible(busy);
         imp.stop_btn.set_sensitive(busy);
     }
@@ -1236,6 +1656,7 @@ impl RnAiChatPanel {
         self.set_busy_ui(false);
         imp.history.borrow_mut().clear();
         imp.pending_images.borrow_mut().clear();
+        self.clear_selection_attachment();
         while let Some(child) = imp.messages_box.first_child() {
             imp.messages_box.remove(&child);
         }
@@ -1272,17 +1693,6 @@ impl RnAiChatPanel {
 
     fn send_prompt(&self) {
         let imp = self.imp();
-        if imp.busy.get() {
-            return;
-        }
-        self.save_current_config();
-        let cfg = imp.config.borrow().clone();
-        if cfg.api_key.trim().is_empty() {
-            imp.settings_revealer.set_reveal_child(true);
-            self.set_status(&gettext("Please enter your OpenRouter API key first."));
-            return;
-        }
-
         let buf = imp.input_view.buffer();
         let prompt = buf
             .text(&buf.start_iter(), &buf.end_iter(), false)
@@ -1291,11 +1701,36 @@ impl RnAiChatPanel {
         if prompt.is_empty() {
             return;
         }
+        if self.send_prompt_text(prompt) {
+            buf.set_text("");
+        }
+    }
+
+    pub(crate) fn send_prompt_text(&self, prompt: String) -> bool {
+        let imp = self.imp();
+        if imp.busy.get() {
+            return false;
+        }
+        let prompt = prompt.trim().to_string();
+        if prompt.is_empty() {
+            return false;
+        }
+        self.save_current_config();
+        let cfg = imp.config.borrow().clone();
+        if cfg.api_key.trim().is_empty() {
+            imp.settings_revealer.set_reveal_child(true);
+            self.set_status(&gettext("Please enter your OpenRouter API key first."));
+            return false;
+        }
 
         let Some(appwindow) = imp.appwindow.upgrade() else {
-            return;
+            return false;
         };
-        buf.set_text("");
+        let origin_canvas_weak = appwindow.active_tab_canvas().map(|c| c.downgrade());
+
+        let attached_selection = imp.attached_selection_image.borrow_mut().take();
+        imp.attachment_picture.set_paintable(None::<&gdk::Texture>);
+        imp.attachment_box.set_visible(false);
 
         self.set_busy_ui(true);
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1303,7 +1738,15 @@ impl RnAiChatPanel {
             prev.store(true, Ordering::Relaxed);
         }
         self.set_status(&gettext("Thinking..."));
-        self.append_bubble(&gettext("You"), &prompt, false);
+        self.append_bubble_full(
+            &gettext("You"),
+            &prompt,
+            false,
+            false,
+            attached_selection.as_ref().map(|(_, bytes)| bytes.as_slice()),
+        );
+        let restore_selection = attached_selection.clone();
+        let selection_b64 = attached_selection.map(|(b64, _)| b64);
 
         imp.history
             .borrow_mut()
@@ -1325,9 +1768,9 @@ impl RnAiChatPanel {
             });
             let mut seen_read_calls: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::new();
-            for _round in 0..MAX_TOOL_ROUNDS {
-                let is_final_round = _round == MAX_TOOL_ROUNDS - 1;
-                let is_near_limit = _round == MAX_TOOL_ROUNDS - 3;
+            for round in 0..MAX_TOOL_ROUNDS {
+                let is_final_round = round == MAX_TOOL_ROUNDS - 1;
+                let is_near_limit = round == MAX_TOOL_ROUNDS - 3;
                 let Some(panel) = panel_weak.upgrade() else {
                     return;
                 };
@@ -1350,7 +1793,7 @@ impl RnAiChatPanel {
                         return;
                     }
                     let mut msgs = Vec::new();
-                    let sys_prompt = if _round == 0 {
+                    let sys_prompt = if round == 0 {
                         first_round_sys_prompt
                             .as_deref()
                             .unwrap_or(BASE_SYS_PROMPT)
@@ -1367,8 +1810,44 @@ impl RnAiChatPanel {
                         }
                     }
 
-                    // Send freshly rendered page images once, without storing their
-                    // base64 blobs in the history.
+                    // Merge attached Lasso crop into the user's round-0 message so we never
+                    // send consecutive user-role messages, and keep it on trimmed retries.
+                    if round == 0 && let Some(sel_b64) = &selection_b64 {
+                        if let Some(last_msg) = msgs.last_mut()
+                            && last_msg.get("role").and_then(|r| r.as_str()) == Some("user")
+                        {
+                            let user_text = last_msg
+                                .get("content")
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            *last_msg = serde_json::json!({
+                                "role": "user",
+                                "content": [
+                                    { "type": "text", "text": user_text },
+                                    {
+                                        "type": "image_url",
+                                        "image_url": { "url": format!("data:image/png;base64,{sel_b64}") }
+                                    }
+                                ]
+                            });
+                        } else {
+                            msgs.push(serde_json::json!({
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": "User-selected canvas crop (high resolution):"
+                                    },
+                                    {
+                                        "type": "image_url",
+                                        "image_url": { "url": format!("data:image/png;base64,{sel_b64}") }
+                                    }
+                                ]
+                            }));
+                        }
+                    }
+
                     if !sent_images.is_empty() && !trimmed_once {
                         let desc = sent_images
                             .iter()
@@ -1492,7 +1971,7 @@ impl RnAiChatPanel {
                                 panel.imp().history.borrow_mut().push(
                                     serde_json::json!({"role": "assistant", "content": text}),
                                 );
-                                panel.append_bubble(&gettext("Assistant"), text, false);
+                                panel.append_assistant_bubble(&gettext("Assistant"), text);
                             } else {
                                 panel.append_bubble(
                                     &gettext("Assistant"),
@@ -1515,15 +1994,10 @@ impl RnAiChatPanel {
                             panel.append_bubble(&gettext("Assistant"), text, false);
                         }
 
-                        let Some(appwindow) = panel.imp().appwindow.upgrade() else {
-                            break;
-                        };
-                        let Some(canvas_weak) =
-                            appwindow.active_tab_canvas().map(|c| c.downgrade())
-                        else {
+                        let Some(canvas_weak) = origin_canvas_weak.as_ref().cloned() else {
                             panel.append_bubble(
                                 &gettext("Tool"),
-                                &gettext("No active note canvas available."),
+                                &gettext("Target note tab was closed or unavailable."),
                                 true,
                             );
                             break;
@@ -1962,24 +2436,34 @@ impl RnAiChatPanel {
                                                 }
                                                 match png_res {
                                                     Ok(Ok(bytes)) => {
-                                                        use base64::Engine as _;
-                                                        let compact = compact_page_image(bytes)
-                                                            .unwrap_or_default();
-                                                        let b64 = base64::engine::general_purpose::STANDARD
-                                                            .encode(compact);
-                                                        rendered_page_images.push((
-                                                            page_idx,
-                                                            scale,
-                                                            b64,
-                                                        ));
-                                                        Ok((
-                                                            serde_json::json!({
-                                                                "page_index": page_idx,
-                                                                "bitmap_scalefactor": scale,
-                                                                "status": "rendered_image_attached"
-                                                            }),
-                                                            rnote_engine::WidgetFlags::default(),
-                                                        ))
+                                                        let b64_res = blocking::unblock(move || {
+                                                            use base64::Engine as _;
+                                                            compact_page_image(bytes).map(|compact| {
+                                                                base64::engine::general_purpose::STANDARD
+                                                                    .encode(compact)
+                                                            })
+                                                        })
+                                                        .await;
+                                                        match b64_res {
+                                                            Some(b64) => {
+                                                                rendered_page_images.push((
+                                                                    page_idx,
+                                                                    scale,
+                                                                    b64,
+                                                                ));
+                                                                Ok((
+                                                                    serde_json::json!({
+                                                                        "page_index": page_idx,
+                                                                        "bitmap_scalefactor": scale,
+                                                                        "status": "rendered_image_attached"
+                                                                    }),
+                                                                    rnote_engine::WidgetFlags::default(),
+                                                                ))
+                                                            }
+                                                            None => Err(anyhow::anyhow!(
+                                                                "Failed to encode rendered page image for page_index {page_idx}"
+                                                            )),
+                                                        }
                                                     }
                                                     Ok(Err(e)) => Err(e),
                                                     Err(e) => Err(anyhow::anyhow!(
@@ -2081,6 +2565,9 @@ impl RnAiChatPanel {
                             .pending_images
                             .borrow_mut()
                             .extend(sent_images);
+                        if round == 0 && let Some((b64, compacted)) = restore_selection {
+                            panel.attach_prepared_selection_image(b64, compacted);
+                        }
                         panel.append_bubble(&gettext("Error"), &e.to_string(), false);
                         panel.set_status(&gettext("Request failed."));
                         panel.set_busy_ui(false);
@@ -2099,6 +2586,7 @@ impl RnAiChatPanel {
                 panel.set_busy_ui(false);
             }
         });
+        true
     }
 }
 

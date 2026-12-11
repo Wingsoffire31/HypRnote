@@ -45,6 +45,12 @@ pub struct VectorImage {
     /// Optional HTML/SVG source when created as an editable HTML/SVG artifact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html_source: Option<HtmlArtifactSource>,
+    /// Extracted plain text (e.g. from imported PDF pages via `pdftotext`) for document search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_text: Option<String>,
+    /// Word-level bounding boxes normalized to `[0.0, 1.0]` for exact PDF search highlighting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extracted_words: Vec<crate::engine::import::ExtractedWord>,
 }
 
 impl Default for VectorImage {
@@ -55,6 +61,8 @@ impl Default for VectorImage {
             crop_offset: Vector2::ZERO,
             rectangle: Rectangle::default(),
             html_source: None,
+            extracted_text: None,
+            extracted_words: Vec::new(),
         }
     }
 }
@@ -198,6 +206,8 @@ impl VectorImage {
                 ),
             rectangle,
             html_source: None,
+            extracted_text: None,
+            extracted_words: Vec::new(),
         })
     }
 
@@ -267,6 +277,8 @@ impl VectorImage {
             crop_offset: Vector2::ZERO,
             rectangle,
             html_source: None,
+            extracted_text: None,
+            extracted_words: Vec::new(),
         })
     }
 
@@ -280,8 +292,8 @@ impl VectorImage {
     ) -> Result<Vec<Self>, anyhow::Error> {
         // TODO: how to avoid this allocation without lifetime issues?
         let data = Arc::new(to_be_read.to_vec());
-        let pdf = if let Some(password) = password {
-            hayro_syntax::Pdf::new_with_password(data, &password)
+        let pdf = if let Some(ref pw) = password {
+            hayro_syntax::Pdf::new_with_password(data, pw)
                 .map_err(|err| anyhow!("Creating Pdf instance failed, Err: {err:?}"))?
         } else {
             hayro_syntax::Pdf::new(data)
@@ -324,6 +336,8 @@ impl VectorImage {
 
         let x = insert_pos[0];
         let mut y = insert_pos[1];
+        let pdf_pages =
+            crate::engine::import::extract_pdf_pages_bbox(to_be_read, password.as_deref());
         let render_cache = hayro_svg::RenderCache::new();
 
         // TODO: investigate if this can be parallelized with rayon's `par_iter()`
@@ -371,17 +385,26 @@ impl VectorImage {
                 );
                 let svg = Svg { svg_data, bounds };
 
-                Some(svg)
+                Some((page_i, svg))
             })
-            .collect::<Vec<Svg>>();
+            .collect::<Vec<(usize, Svg)>>();
 
         svgs.into_par_iter()
-            .map(|svg| {
-                Self::from_svg_str(
+            .map(|(page_i, svg)| {
+                let mut vi = Self::from_svg_str(
                     svg.svg_data.as_str(),
                     svg.bounds.mins,
                     ImageSizeOption::ImposeSize(svg.bounds.extents()),
-                )
+                )?;
+                if let Some(page_info) = pdf_pages.get(page_i) {
+                    if !page_info.text.is_empty() {
+                        vi.extracted_text = Some(page_info.text.clone());
+                    }
+                    if !page_info.words.is_empty() {
+                        vi.extracted_words = page_info.words.clone();
+                    }
+                }
+                Ok(vi)
             })
             .collect()
     }

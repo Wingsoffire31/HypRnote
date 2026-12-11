@@ -235,6 +235,7 @@ impl Engine {
         // pop clip
         snapshot.pop();
 
+        self.draw_search_highlights_to_gtk_snapshot(snapshot);
         self.draw_origin_indicator_to_gtk_snapshot(snapshot)?;
 
         snapshot.restore();
@@ -262,6 +263,51 @@ impl Engine {
         }
 
         Ok(())
+    }
+
+    #[cfg(feature = "ui")]
+    fn draw_search_highlights_to_gtk_snapshot(&self, snapshot: &gtk4::Snapshot) {
+        use crate::ext::GrapheneRectExt;
+        use gtk4::{gdk, graphene, gsk, prelude::*};
+        use p2d::bounding_volume::BoundingVolume;
+
+        if self.search_highlight_matches.is_empty() && self.search_active_match.is_none() {
+            return;
+        }
+
+        let viewport = self.camera.viewport();
+        let total_zoom = self.camera.total_zoom().max(0.05);
+        let fill_other = gdk::RGBA::new(1.0, 0.84, 0.0, 0.30);
+        let fill_active = gdk::RGBA::new(1.0, 0.48, 0.0, 0.38);
+        let border_active = gdk::RGBA::new(1.0, 0.42, 0.0, 0.95);
+        let border_w = (2.5 / total_zoom) as f32;
+
+        for &aabb in &self.search_highlight_matches {
+            if !aabb.intersects(&viewport) {
+                continue;
+            }
+            let rect = graphene::Rect::from_p2d_aabb(aabb.loosened(2.0));
+            snapshot.append_color(&fill_other, &rect);
+        }
+
+        if let Some(active) = self.search_active_match
+            && active.intersects(&viewport)
+        {
+            let rect = graphene::Rect::from_p2d_aabb(active.loosened(3.0));
+            snapshot.append_color(&fill_active, &rect);
+            let rounded_rect = gsk::RoundedRect::new(
+                rect,
+                graphene::Size::zero(),
+                graphene::Size::zero(),
+                graphene::Size::zero(),
+                graphene::Size::zero(),
+            );
+            snapshot.append_border(
+                &rounded_rect,
+                &[border_w, border_w, border_w, border_w],
+                &[border_active, border_active, border_active, border_active],
+            );
+        }
     }
 
     #[cfg(feature = "ui")]

@@ -48,24 +48,24 @@
                   </object>
                 </child>
                 <child>
-                  <object class="GtkButton">
-                    <property name="icon-name">tab-new-symbolic</property>
-                    <property name="action-name">win.new-tab</property>
-                    <property name="tooltip-text" translatable="yes">New Tab</property>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkButton">
-                    <property name="icon-name">view-grid-symbolic</property>
-                    <property name="action-name">overview.open</property>
-                    <property name="tooltip-text" translatable="yes">View Open Tabs</property>
-                  </object>
-                </child>
-                <child>
                   <object class="GtkToggleButton">
                     <property name="icon-name">focus-mode-symbolic</property>
                     <property name="action-name">win.focus-mode</property>
                     <property name="tooltip-text" translatable="yes">Focus Mode</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkButton">
+                    <property name="icon-name">view-paged-symbolic</property>
+                    <property name="action-name">win.open-pages-panel</property>
+                    <property name="tooltip-text">Seitenübersicht &amp; Lesezeichen</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkButton">
+                    <property name="icon-name">system-search-symbolic</property>
+                    <property name="action-name">win.toggle-search</property>
+                    <property name="tooltip-text">Text suchen (Strg+F)</property>
                   </object>
                 </child>
               </object>

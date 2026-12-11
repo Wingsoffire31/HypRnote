@@ -340,7 +340,10 @@ impl Engine {
         oneshot_receiver
     }
 
-    fn stroke_content_from_sorted_keys(&self, keys: Vec<crate::store::StrokeKey>) -> StrokeContent {
+    pub(super) fn stroke_content_from_sorted_keys(
+        &self,
+        keys: Vec<crate::store::StrokeKey>,
+    ) -> StrokeContent {
         self.store
             .fetch_stroke_content(&keys)
             .with_background(self.document.config.background)
@@ -723,6 +726,62 @@ impl Engine {
         oneshot_receiver
     }
 
+    /// Export a single document page (`page_index`, 0-based) as a fast thumbnail PNG bounded by `max_dim`.
+    pub fn export_doc_page_thumbnail_png(
+        &self,
+        page_index: usize,
+        max_dim: f64,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        let (oneshot_sender, oneshot_receiver) = oneshot::channel::<anyhow::Result<Vec<u8>>>();
+        let doc_pages_export_prefs = self.config.read().export_prefs.doc_pages_export_prefs;
+
+        let pages = self.navigation_pages_bounds();
+        let page_info = pages.get(page_index).copied().map(|page_bounds| {
+            let keys = self
+                .store
+                .stroke_keys_as_rendered_intersecting_bounds(page_bounds);
+            let page_content = self
+                .stroke_content_from_sorted_keys(keys)
+                .with_bounds(page_bounds);
+            (page_bounds, page_content)
+        });
+        let total_pages = pages.len();
+
+        rayon::spawn(move || {
+            let result = || -> anyhow::Result<Vec<u8>> {
+                let Some((page_bounds, page_content)) = page_info else {
+                    anyhow::bail!("page_index {page_index} out of range ({total_pages} pages)");
+                };
+                let max_extent = page_bounds.extents()[0].max(page_bounds.extents()[1]).max(1.0);
+                let scale = (max_dim / max_extent).clamp(0.05, 1.0);
+
+                crate::Image::gen_with_cairo(
+                    |cairo_cx| {
+                        page_content.draw_to_cairo(
+                            cairo_cx,
+                            doc_pages_export_prefs.with_background,
+                            doc_pages_export_prefs.with_pattern,
+                            false,
+                            0.0,
+                            scale,
+                        )
+                    },
+                    page_bounds,
+                    scale,
+                )?
+                .into_encoded_bytes(image::ImageFormat::Png, None)
+            };
+
+            if oneshot_sender.send(result()).is_err() {
+                error!(
+                    "Sending result to receiver failed while exporting page thumbnail as Png bytes. Receiver already dropped."
+                );
+            }
+        });
+
+        oneshot_receiver
+    }
+
     /// Export a single document page (`page_index`, 0-based) as PNG bytes.
     pub fn export_doc_page_png(
         &self,
@@ -746,7 +805,7 @@ impl Engine {
         let total_pages = pages.len();
 
         rayon::spawn(move || {
-            let mut result = || -> anyhow::Result<Vec<u8>> {
+            let result = || -> anyhow::Result<Vec<u8>> {
                 let Some((page_bounds, page_content)) = page_info else {
                     anyhow::bail!("page_index {page_index} out of range ({total_pages} pages)");
                 };

@@ -19,7 +19,9 @@ use rnote_engine::pens::PenStyle;
 use rnote_engine::strokes::resize::{ImageSizeOption, Resize};
 use rnote_engine::strokes::textstroke::TextAttribute;
 use rnote_engine::{Camera, Engine};
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::str::FromStr;
 use std::time::Instant;
 use tracing::{debug, error};
@@ -136,6 +138,12 @@ impl RnAppWindow {
         self.add_action(&action_save_as_sticker);
         let action_crop_image = gio::SimpleAction::new("crop-image", None);
         self.add_action(&action_crop_image);
+        let action_send_selection_to_ai = gio::SimpleAction::new("send-selection-to-ai", None);
+        self.add_action(&action_send_selection_to_ai);
+        let action_open_pages_panel = gio::SimpleAction::new("open-pages-panel", None);
+        self.add_action(&action_open_pages_panel);
+        let action_toggle_search = gio::SimpleAction::new("toggle-search", None);
+        self.add_action(&action_toggle_search);
         let action_active_tab_move_left = gio::SimpleAction::new("active-tab-move-left", None);
         self.add_action(&action_active_tab_move_left);
         let action_active_tab_move_right = gio::SimpleAction::new("active-tab-move-right", None);
@@ -1360,12 +1368,145 @@ impl RnAppWindow {
                 dialogs::crop::dialog_crop_image(&appwindow, &canvas);
             }
         ));
+
+        // Send selected canvas crop as high-resolution PNG to AI Assistant
+        let send_sel_gen = Rc::new(Cell::new(0u64));
+        action_send_selection_to_ai.connect_activate(clone!(
+            #[weak(rename_to = appwindow)]
+            self,
+            #[strong]
+            send_sel_gen,
+            move |_, _| {
+                let my_gen = send_sel_gen.get().wrapping_add(1);
+                send_sel_gen.set(my_gen);
+                glib::spawn_future_local(clone!(
+                    #[weak]
+                    appwindow,
+                    #[strong]
+                    send_sel_gen,
+                    async move {
+                        let Some(canvas) = appwindow.active_tab_canvas() else {
+                            return;
+                        };
+                        let (is_empty, scale) = match canvas.try_engine_ref() {
+                            Ok(engine) => {
+                                let Some(bounds) = engine.selection_bounds() else {
+                                    appwindow.overlays().dispatch_toast_error(
+                                        "Bitte zuerst einen Bereich mit dem Auswahl-Werkzeug markieren.",
+                                    );
+                                    return;
+                                };
+                                const MAX_AI_SELECTION_DIM: f64 = 2400.0;
+                                let max_dim =
+                                    (bounds.extents()[0].max(bounds.extents()[1]) + 24.0).max(1.0);
+                                (false, (MAX_AI_SELECTION_DIM / max_dim).clamp(0.25, 2.0))
+                            }
+                            Err(_) => {
+                                appwindow.overlays().dispatch_toast_error(
+                                    "Canvas ist gerade beschäftigt — bitte erneut versuchen.",
+                                );
+                                return;
+                            }
+                        };
+                        if is_empty {
+                            return;
+                        }
+                        let prefs = rnote_engine::engine::export::SelectionExportPrefs {
+                            export_format: rnote_engine::engine::export::SelectionExportFormat::Png,
+                            with_background: true,
+                            with_pattern: true,
+                            optimize_printing: false,
+                            bitmap_scalefactor: scale,
+                            jpeg_quality: 90,
+                            margin: 12.0,
+                        };
+                        let rx = match canvas.try_engine_ref() {
+                            Ok(engine) => engine.export_selection(Some(prefs)),
+                            Err(_) => return,
+                        };
+                        match rx.await {
+                            Ok(Ok(Some(bytes))) => {
+                                if send_sel_gen.get() != my_gen {
+                                    return;
+                                }
+                                let prepared = blocking::unblock(move || {
+                                    crate::aichat::prepare_selection_image(bytes)
+                                })
+                                .await;
+                                if send_sel_gen.get() != my_gen {
+                                    return;
+                                }
+                                if let Some((b64, compacted)) = prepared {
+                                    appwindow
+                                        .main_header()
+                                        .ai_chat_reveal_toggle()
+                                        .set_active(true);
+                                    appwindow
+                                        .ai_chat_panel()
+                                        .attach_prepared_selection_image(b64, compacted);
+                                } else {
+                                    appwindow.overlays().dispatch_toast_error(
+                                        "Fehler beim Verarbeiten des Auswahl-Bilds.",
+                                    );
+                                }
+                            }
+                            Ok(Ok(None)) => {
+                                appwindow.overlays().dispatch_toast_error(
+                                    "Keine Auswahl zum Senden gefunden.",
+                                );
+                            }
+                            Ok(Err(e)) => {
+                                appwindow.overlays().dispatch_toast_error(&format!(
+                                    "Export der Auswahl fehlgeschlagen: {e}"
+                                ));
+                            }
+                            Err(_) => {
+                                appwindow.overlays().dispatch_toast_error(
+                                    "Export der Auswahl wurde abgebrochen.",
+                                );
+                            }
+                        }
+                    }
+                ));
+            }
+        ));
+
+        // Open Pages & Bookmarks sidebar panel
+        action_open_pages_panel.connect_activate(clone!(
+            #[weak(rename_to = appwindow)]
+            self,
+            move |_, _| {
+                let sidebar = appwindow.sidebar();
+                let stack = sidebar.sidebar_stack();
+                let already_pages =
+                    stack.visible_child_name().as_deref() == Some("pages_page");
+                let already_shown = appwindow.split_view().shows_sidebar();
+                if !already_shown {
+                    appwindow.split_view().set_show_sidebar(true);
+                }
+                if !already_pages {
+                    stack.set_visible_child_name("pages_page");
+                } else if already_shown {
+                    sidebar.pages_panel().refresh();
+                }
+            }
+        ));
+
+        // Toggle document-wide text search bar
+        action_toggle_search.connect_activate(clone!(
+            #[weak(rename_to = appwindow)]
+            self,
+            move |_, _| {
+                appwindow.toggle_search();
+            }
+        ));
     }
 
     pub(crate) fn setup_action_accels(&self) {
         let app = self.app();
 
         app.set_accels_for_action("win.active-tab-close", &["<Ctrl>w"]);
+        app.set_accels_for_action("win.toggle-search", &["<Ctrl>f"]);
         app.set_accels_for_action("win.fullscreen", &["F11"]);
         app.set_accels_for_action("win.keyboard-shortcuts", &["<Ctrl>question"]);
         app.set_accels_for_action("win.toggle-overview", &["<Ctrl><Shift>o"]);

@@ -32,8 +32,12 @@ pub struct Arrow {
     /// Start of the arrow.
     pub start: Vector2,
 
-    /// Tip of the arow.
+    /// Tip of the arrow.
     pub tip: Vector2,
+
+    /// Optional custom arrowhead wing length (set when dragging the arrowhead handles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_length: Option<f64>,
 }
 
 impl Transformable for Arrow {
@@ -51,6 +55,9 @@ impl Transformable for Arrow {
     fn scale(&mut self, scale: Vector2) {
         self.start *= scale;
         self.tip *= scale;
+        if let Some(len) = &mut self.tip_length {
+            *len = (*len * ((scale.x.abs() + scale.y.abs()) * 0.5)).max(2.0);
+        }
     }
 }
 
@@ -73,17 +80,22 @@ impl Shapeable for Arrow {
 }
 
 impl Arrow {
-    /// The tip lines (rline & lline) default length, is the actual length when
-    /// no stroke width is associated with the arrow, if there is, it is used as
-    /// the base length for the actual width calculation.
-    const TIP_LINES_DEFAULT_LENGTH: f64 = 10.0;
+    /// Compact base length for the tip lines when stroke width is zero or unset.
+    const TIP_LINES_DEFAULT_LENGTH: f64 = 6.0;
+
+    /// Multiplier added per unit of stroke width so thicker arrows get longer tips.
+    const TIP_LINES_WIDTH_FACTOR: f64 = 2.2;
 
     /// The angle for `rline` and `lline` to the stem of the arrow.
     const TIP_LINES_STEM_OBTUSE_ANGLE: f64 = (13.0 / 16.0) * std::f64::consts::PI;
 
     /// Creating a new arrow with the given start and tip vectors.
     pub fn new(start: Vector2, tip: Vector2) -> Self {
-        Self { start, tip }
+        Self {
+            start,
+            tip,
+            tip_length: None,
+        }
     }
 
     /// Split the stem of the arrow into the given number of lines.
@@ -159,17 +171,14 @@ impl Arrow {
 
     /// Compute the length of the tip lines.
     ///
-    /// Scales with the arrow length so long arrows get a proportionally larger
-    /// head while short arrows keep a sane, bounded one. Stroke width is still
-    /// taken into account for thick strokes.
+    /// Returns the custom dragged length if set, otherwise a compact base length
+    /// plus an offset proportional only to stroke width.
     fn compute_tip_lines_length(&self, stroke_width: Option<f64>) -> f64 {
-        let stem_length = (self.tip - self.start).length();
-        let stroke_factor = 1.0 + 0.18 * stroke_width.unwrap_or(0.0).max(0.0);
-        let proportional = stem_length * 0.18 * stroke_factor;
-        let minimum = Self::TIP_LINES_DEFAULT_LENGTH * stroke_factor * 0.5;
-        let maximum = (stem_length * 0.45).max(1.0);
-
-        proportional.max(minimum).min(maximum).max(1.0)
+        if let Some(custom) = self.tip_length {
+            return custom.max(2.0);
+        }
+        let width = stroke_width.unwrap_or(0.0).max(0.0);
+        Self::TIP_LINES_DEFAULT_LENGTH + width * Self::TIP_LINES_WIDTH_FACTOR
     }
 }
 
@@ -178,22 +187,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tip_length_scales_with_arrow_length() {
+    fn tip_length_is_independent_of_arrow_length() {
         let short = Arrow::new(Vector2::ZERO, Vector2::new(40.0, 0.0));
         let long = Arrow::new(Vector2::ZERO, Vector2::new(400.0, 0.0));
 
-        let short_tip = short.compute_tip_lines_length(None);
-        let long_tip = long.compute_tip_lines_length(None);
-        assert!(long_tip > short_tip * 5.0, "{short_tip} -> {long_tip}");
-        assert!(short_tip <= 40.0 * 0.45, "tip longer than stem: {short_tip}");
-        assert!(long_tip <= 400.0 * 0.45, "tip longer than stem: {long_tip}");
+        assert!(
+            (short.compute_tip_lines_length(Some(2.0)) - long.compute_tip_lines_length(Some(2.0)))
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (short.compute_tip_lines_length(None) - Arrow::TIP_LINES_DEFAULT_LENGTH).abs() < 1e-9
+        );
     }
 
     #[test]
-    fn thick_strokes_get_slightly_longer_tips() {
+    fn thick_strokes_get_longer_tips() {
         let arrow = Arrow::new(Vector2::ZERO, Vector2::new(200.0, 0.0));
-        let thin = arrow.compute_tip_lines_length(None);
-        let thick = arrow.compute_tip_lines_length(Some(4.0));
-        assert!(thick > thin);
+        let thin = arrow.compute_tip_lines_length(Some(1.0));
+        let medium = arrow.compute_tip_lines_length(Some(4.0));
+        let thick = arrow.compute_tip_lines_length(Some(10.0));
+        assert!(thin < medium && medium < thick);
     }
 }

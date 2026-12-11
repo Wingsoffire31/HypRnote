@@ -115,6 +115,7 @@ impl RnAppWindow {
                     );
                     self.refresh_ui();
                 } else {
+                    self.overlays().colorpicker().set_eyedropper_active(false);
                     self.set_pen_style(pen_style);
                 }
             }
@@ -259,6 +260,10 @@ impl RnAppWindow {
         self.imp().overlays.get()
     }
 
+    pub(crate) fn ai_chat_panel(&self) -> crate::RnAiChatPanel {
+        self.imp().ai_chat_panel.get()
+    }
+
     /// Must be called after application is associated with the window else the init will panic
     pub(crate) fn init(&self, add_initial_tab: bool) {
         let imp = self.imp();
@@ -293,6 +298,29 @@ impl RnAppWindow {
         import_controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
         import_controller.add_shortcut(import_shortcut);
         self.add_controller(import_controller);
+
+        // Ctrl+F toggles/focuses the document-wide text search bar.
+        let win_shortcuts = gtk4::ShortcutController::new();
+        win_shortcuts.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        if let Some(search_trigger) = gtk4::ShortcutTrigger::parse_string("<Control>f") {
+            let search_action = gtk4::CallbackAction::new(clone!(
+                #[weak(rename_to = window)]
+                self,
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |_, _| {
+                    window.toggle_search();
+                    glib::Propagation::Stop
+                }
+            ));
+            win_shortcuts.add_shortcut(gtk4::Shortcut::new(
+                Some(search_trigger),
+                Some(search_action),
+            ));
+        }
+        self.add_controller(win_shortcuts);
+
+        self.setup_search();
 
         // Window-level arrow navigation so Up/Down smoothly scroll and Left/Right
         // jump page-by-page immediately without having to click into the canvas first.
@@ -337,6 +365,14 @@ impl RnAppWindow {
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |_, key, _, modifiers| {
+                if key == gdk::Key::Escape && window.overlays().colorpicker().eyedropper_active() {
+                    window.overlays().colorpicker().set_eyedropper_active(false);
+                    return glib::Propagation::Stop;
+                }
+                if key == gdk::Key::Escape && window.imp().search_revealer.reveals_child() {
+                    window.close_search();
+                    return glib::Propagation::Stop;
+                }
                 if modifiers.intersects(
                     gdk::ModifierType::ALT_MASK
                         | gdk::ModifierType::SUPER_MASK
@@ -360,7 +396,7 @@ impl RnAppWindow {
                     return glib::Propagation::Proceed;
                 }
 
-                // Never hijack arrow keys from text inputs, dropdowns, or popovers.
+                // Never hijack arrow keys from text inputs, dropdowns, popovers, or dialogs.
                 if let Some(focus_widget) = gtk4::prelude::GtkWindowExt::focus(&window)
                     && (focus_widget.is::<gtk4::Editable>()
                         || focus_widget.is::<gtk4::TextView>()
@@ -368,7 +404,8 @@ impl RnAppWindow {
                         || focus_widget.ancestor(gtk4::Editable::static_type()).is_some()
                         || focus_widget.ancestor(gtk4::TextView::static_type()).is_some()
                         || focus_widget.ancestor(gtk4::DropDown::static_type()).is_some()
-                        || focus_widget.ancestor(gtk4::Popover::static_type()).is_some())
+                        || focus_widget.ancestor(gtk4::Popover::static_type()).is_some()
+                        || focus_widget.ancestor(adw::Dialog::static_type()).is_some())
                 {
                     return glib::Propagation::Proceed;
                 }
@@ -751,6 +788,255 @@ impl RnAppWindow {
             .refresh_page_indicator(current, total);
     }
 
+    fn setup_search(&self) {
+        let imp = self.imp();
+        let revealer = imp.search_revealer.get();
+        revealer.connect_reveal_child_notify(|r| {
+            if r.reveals_child() {
+                r.set_visible(true);
+            } else if !r.is_child_revealed() {
+                r.set_visible(false);
+            }
+        });
+        revealer.connect_child_revealed_notify(|r| {
+            if !r.reveals_child() && !r.is_child_revealed() {
+                r.set_visible(false);
+            }
+        });
+
+        gtk4::prelude::EditableExt::connect_changed(
+            &imp.search_entry.get(),
+            clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_| {
+                    window.run_text_search();
+                }
+            ),
+        );
+        imp.search_entry.connect_activate(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |entry| {
+                let current_query = entry.text().to_string();
+                let needs_refresh = window.imp().last_search_query.borrow().as_str()
+                    != current_query.as_str()
+                    || window.imp().search_matches.borrow().is_empty();
+                if needs_refresh {
+                    window.run_text_search();
+                } else {
+                    window.step_search_match(1);
+                }
+            }
+        ));
+        imp.search_prev_button.connect_clicked(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| {
+                window.step_search_match(-1);
+            }
+        ));
+        imp.search_next_button.connect_clicked(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| {
+                window.step_search_match(1);
+            }
+        ));
+        imp.search_close_button.connect_clicked(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| {
+                window.close_search();
+            }
+        ));
+
+        imp.search_entry.connect_stop_search(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| {
+                window.close_search();
+            }
+        ));
+
+        let entry_key = gtk4::EventControllerKey::new();
+        entry_key.connect_key_pressed(clone!(
+            #[weak(rename_to = window)]
+            self,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, mods| {
+                if key == gdk::Key::Escape {
+                    window.close_search();
+                    return glib::Propagation::Stop;
+                }
+                if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+                    && mods.contains(gdk::ModifierType::SHIFT_MASK)
+                {
+                    window.step_search_match(-1);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            }
+        ));
+        imp.search_entry.add_controller(entry_key);
+
+        // Refresh pages panel when the sidebar becomes visible on pages_page.
+        self.split_view().connect_show_sidebar_notify(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |split| {
+                if split.shows_sidebar()
+                    && window.sidebar().sidebar_stack().visible_child_name().as_deref()
+                        == Some("pages_page")
+                {
+                    window.sidebar().pages_panel().refresh();
+                }
+            }
+        ));
+
+        // Keep pages panel, eyedropper, and active search bar synced with tab switches.
+        self.overlays().tabview().connect_selected_page_notify(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| {
+                window.overlays().colorpicker().set_eyedropper_active(false);
+                if window.split_view().shows_sidebar()
+                    && window.sidebar().sidebar_stack().visible_child_name().as_deref()
+                        == Some("pages_page")
+                {
+                    window.sidebar().pages_panel().refresh();
+                }
+                window.clear_all_tabs_search_highlights();
+                if window.imp().search_revealer.reveals_child() {
+                    window.run_text_search();
+                }
+            }
+        ));
+    }
+
+    pub(crate) fn clear_all_tabs_search_highlights(&self) {
+        let tabview = self.overlays().tabview();
+        for idx in 0..tabview.n_pages() {
+            let page = tabview.nth_page(idx);
+            if let Ok(wrapper) = page.child().downcast::<RnCanvasWrapper>() {
+                let canvas = wrapper.canvas();
+                if let Ok(mut engine) = canvas.try_engine_mut() {
+                    let wf = engine.clear_search_highlights();
+                    drop(engine);
+                    self.handle_widget_flags(wf, &canvas);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn toggle_search(&self) {
+        let imp = self.imp();
+        let search_entry_widget = imp.search_entry.get().upcast::<Widget>();
+        let entry_has_focus = gtk4::prelude::GtkWindowExt::focus(self)
+            .is_some_and(|w| w == search_entry_widget || w.is_ancestor(&search_entry_widget));
+        if !imp.search_revealer.reveals_child() {
+            imp.search_revealer.set_visible(true);
+            imp.search_revealer.set_reveal_child(true);
+            imp.search_entry.grab_focus();
+            imp.search_entry.select_region(0, -1);
+            self.run_text_search();
+        } else if !entry_has_focus {
+            imp.search_entry.grab_focus();
+            imp.search_entry.select_region(0, -1);
+        } else {
+            self.close_search();
+        }
+    }
+
+    pub(crate) fn close_search(&self) {
+        let imp = self.imp();
+        imp.search_revealer.set_reveal_child(false);
+        self.clear_all_tabs_search_highlights();
+        if let Some(canvas) = self.active_tab_canvas() {
+            canvas.grab_focus();
+        }
+    }
+
+    fn run_text_search(&self) {
+        let imp = self.imp();
+        let query = imp.search_entry.text().to_string();
+        *imp.last_search_query.borrow_mut() = query.clone();
+        let Some(canvas) = self.active_tab_canvas() else {
+            imp.search_matches.borrow_mut().clear();
+            imp.search_count_label.set_text("0 / 0");
+            return;
+        };
+        let matches = canvas.engine_ref().search_text_detailed(&query);
+        let count = matches.len();
+        *imp.search_matches.borrow_mut() = matches;
+        imp.search_match_idx.set(0);
+
+        if count == 0 {
+            let wf = canvas.engine_mut().clear_search_highlights();
+            self.handle_widget_flags(wf, &canvas);
+            if query.trim().is_empty() {
+                imp.search_count_label.set_text("0 / 0");
+                imp.search_count_label.set_tooltip_text(None);
+            } else if canvas.engine_ref().has_unindexed_image_pages() {
+                imp.search_count_label
+                    .set_text("0 Treffer (PDFs ggf. neu importieren)");
+                imp.search_count_label.set_tooltip_text(Some(
+                    "Ältere bereits gespeicherte PDFs haben noch keinen Textindex — neu importierte PDFs werden automatisch wortgenau durchsucht.",
+                ));
+            } else {
+                imp.search_count_label.set_text("Keine Treffer");
+                imp.search_count_label.set_tooltip_text(None);
+            }
+        } else {
+            imp.search_count_label.set_tooltip_text(None);
+            self.focus_search_match(0);
+        }
+    }
+
+    fn step_search_match(&self, delta: isize) {
+        let count = self.imp().search_matches.borrow().len();
+        if count == 0 {
+            return;
+        }
+        let cur = self.imp().search_match_idx.get() as isize;
+        let next = (cur + delta).rem_euclid(count as isize) as usize;
+        self.imp().search_match_idx.set(next);
+        self.focus_search_match(next);
+    }
+
+    fn focus_search_match(&self, idx: usize) {
+        let (all_bounds, total, matched) = {
+            let matches = self.imp().search_matches.borrow();
+            let bounds: Vec<p2d::bounding_volume::Aabb> =
+                matches.iter().map(|m| m.bounds).collect();
+            (bounds, matches.len(), matches.get(idx).cloned())
+        };
+        let Some(matched) = matched else {
+            self.imp().search_count_label.set_text("0 / 0");
+            return;
+        };
+        let Some(canvas) = self.active_tab_canvas() else {
+            return;
+        };
+        let parent_size = canvas
+            .parent()
+            .map(|p| Vector2::new(p.width() as f64, p.height() as f64));
+        let mut wf = canvas
+            .engine_mut()
+            .set_search_highlights(all_bounds, Some(matched.bounds));
+        wf |= canvas
+            .engine_mut()
+            .focus_bounds(matched.bounds, parent_size);
+        self.handle_widget_flags(wf, &canvas);
+        self.imp().search_count_label.set_text(&format!(
+            "{} / {} (S. {})",
+            idx + 1,
+            total,
+            matched.page
+        ));
+    }
+
     pub(crate) fn active_tab_wrapper(&self) -> Option<RnCanvasWrapper> {
         self.active_tab_page()
             .map(|c| c.child().downcast::<RnCanvasWrapper>().unwrap())
@@ -915,6 +1201,11 @@ impl RnAppWindow {
     }
 
     pub(crate) fn refresh_titles(&self, canvas: &RnCanvas) {
+        if let Some(active) = self.active_tab_canvas()
+            && &active != canvas
+        {
+            return;
+        }
         // Titles
         let title = canvas.doc_title_display();
         let subtitle = canvas.doc_folderpath_display();
@@ -960,6 +1251,16 @@ impl RnAppWindow {
         {
             Ok(Some(wrapper)) => {
                 self.overlays().progressbar_finish();
+                if self.split_view().shows_sidebar()
+                    && self
+                        .sidebar()
+                        .sidebar_stack()
+                        .visible_child_name()
+                        .as_deref()
+                        == Some("pages_page")
+                {
+                    self.sidebar().pages_panel().refresh();
+                }
                 Some(wrapper)
             }
             Ok(None) => {

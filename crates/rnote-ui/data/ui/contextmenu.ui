@@ -23,6 +23,10 @@
             <attribute name="action">win.save-as-sticker</attribute>
           </item>
           <item>
+            <attribute name="label" translatable="yes">Send Selection to _AI</attribute>
+            <attribute name="action">win.send-selection-to-ai</attribute>
+          </item>
+          <item>
             <attribute name="label" translatable="yes">_Crop Image…</attribute>
             <attribute name="action">win.crop-image</attribute>
           </item>
