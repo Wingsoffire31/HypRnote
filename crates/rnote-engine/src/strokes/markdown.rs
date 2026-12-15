@@ -803,8 +803,8 @@ fn measure_word<T: Text>(
         if let Some(lm) = layout.line_metric(0) {
             return (
                 w + pad,
-                lm.baseline.max(font_size * 0.7),
-                (lm.height - lm.baseline).max(font_size * 0.2),
+                lm.baseline.max(0.0),
+                (lm.height - lm.baseline).max(0.0),
             );
         }
         return (w + pad, size.height * 0.8, size.height * 0.2);
@@ -930,14 +930,8 @@ fn wrap_atoms(atoms: Vec<Atom>, max_width: f64, default_font_size: f64) -> Vec<W
                 let removed = cur_atoms.pop().unwrap();
                 cur_w -= removed.width();
             }
-            let ascent = cur_atoms
-                .iter()
-                .map(|a| a.ascent())
-                .fold(default_font_size * 0.75, f64::max);
-            let descent = cur_atoms
-                .iter()
-                .map(|a| a.descent())
-                .fold(default_font_size * 0.25, f64::max);
+            let ascent = cur_atoms.iter().map(|a| a.ascent()).fold(0.0_f64, f64::max);
+            let descent = cur_atoms.iter().map(|a| a.descent()).fold(0.0_f64, f64::max);
             lines.push(WrappedLine {
                 atoms: std::mem::take(&mut cur_atoms),
                 width: cur_w,
@@ -956,14 +950,14 @@ fn wrap_atoms(atoms: Vec<Atom>, max_width: f64, default_font_size: f64) -> Vec<W
     }
 
     if !cur_atoms.is_empty() || lines.is_empty() {
-        let ascent = cur_atoms
-            .iter()
-            .map(|a| a.ascent())
-            .fold(default_font_size * 0.75, f64::max);
-        let descent = cur_atoms
-            .iter()
-            .map(|a| a.descent())
-            .fold(default_font_size * 0.25, f64::max);
+        let (ascent, descent) = if cur_atoms.is_empty() {
+            (default_font_size * 0.75, default_font_size * 0.25)
+        } else {
+            (
+                cur_atoms.iter().map(|a| a.ascent()).fold(0.0_f64, f64::max),
+                cur_atoms.iter().map(|a| a.descent()).fold(0.0_f64, f64::max),
+            )
+        };
         lines.push(WrappedLine {
             atoms: cur_atoms,
             width: cur_w,
@@ -985,9 +979,8 @@ fn draw_wrapped_lines(
     style: &TextStyle,
 ) -> (f64, f64) {
     let mut max_w = 0.0_f64;
-    let line_gap = font_size * 0.22;
 
-    for (idx, line) in lines.iter().enumerate() {
+    for line in lines {
         let baseline_y = y + line.ascent;
         let offset_x = if avail_w.is_finite() {
             match style.alignment {
@@ -1087,24 +1080,17 @@ fn draw_wrapped_lines(
 
         max_w = max_w.max(line.width);
         y += line.ascent + line.descent;
-        if idx + 1 < lines.len() {
-            y += line_gap;
-        }
     }
 
     (max_w, y)
 }
 
-fn measure_wrapped_lines(lines: &[WrappedLine], font_size: f64) -> (f64, f64) {
+fn measure_wrapped_lines(lines: &[WrappedLine], _font_size: f64) -> (f64, f64) {
     let mut max_w = 0.0_f64;
     let mut total_h = 0.0_f64;
-    let line_gap = font_size * 0.22;
-    for (idx, line) in lines.iter().enumerate() {
+    for line in lines {
         max_w = max_w.max(line.width);
         total_h += line.ascent + line.descent;
-        if idx + 1 < lines.len() {
-            total_h += line_gap;
-        }
     }
     (max_w, total_h)
 }
@@ -1231,8 +1217,7 @@ pub fn measure_markdown<T: Text>(piet_text: &mut T, text: &str, style: &TextStyl
                 total_h += h + if *level <= 2 { fs * 0.2 } else { 0.0 };
             }
             Block::Paragraph { lines: para_lines } => {
-                let line_gap = fs * 0.22;
-                for (li, l_inlines) in para_lines.iter().enumerate() {
+                for l_inlines in para_lines {
                     let atoms = tokenize_inlines(piet_text, l_inlines, fs, false, style);
                     let wrapped = wrap_atoms(atoms, max_w_limit, fs);
                     let (w, h) = measure_wrapped_lines(&wrapped, fs);
@@ -1241,18 +1226,15 @@ pub fn measure_markdown<T: Text>(piet_text: &mut T, text: &str, style: &TextStyl
                         total_w = total_w.max(max_w_limit);
                     }
                     total_h += h;
-                    if li + 1 < para_lines.len() {
-                        total_h += line_gap;
-                    }
                 }
             }
             Block::DisplayMath { latex } => {
-                let m = latex::measure_latex(piet_text, latex, fs * 1.15, true, &style.font_family);
+                let m = latex::measure_latex(piet_text, latex, fs, true, &style.font_family);
                 total_w = total_w.max(m.width);
                 if max_w_limit.is_finite() {
                     total_w = total_w.max(max_w_limit);
                 }
-                total_h += m.height() + fs * 0.2;
+                total_h += m.height();
             }
             Block::CodeBlock { code } => {
                 let pad = fs * 0.4;
@@ -1268,7 +1250,7 @@ pub fn measure_markdown<T: Text>(piet_text: &mut T, text: &str, style: &TextStyl
                 let indent = fs * 0.85;
                 let avail = (max_w_limit - indent).max(fs * 2.0);
                 let mut q_h = 0.0;
-                for (li, l_inlines) in lines.iter().enumerate() {
+                for l_inlines in lines {
                     let atoms = tokenize_inlines(piet_text, l_inlines, fs, false, style);
                     let wrapped = wrap_atoms(atoms, avail, fs);
                     let (w, h) = measure_wrapped_lines(&wrapped, fs);
@@ -1276,7 +1258,7 @@ pub fn measure_markdown<T: Text>(piet_text: &mut T, text: &str, style: &TextStyl
                     if max_w_limit.is_finite() && aligned_to_box {
                         total_w = total_w.max(max_w_limit);
                     }
-                    q_h += h + if li + 1 < lines.len() { fs * 0.2 } else { 0.0 };
+                    q_h += h;
                 }
                 total_h += q_h;
             }
@@ -1367,33 +1349,28 @@ pub fn draw_markdown(
                 }
             }
             Block::Paragraph { lines: para_lines } => {
-                let line_gap = fs * 0.22;
-                for (li, l_inlines) in para_lines.iter().enumerate() {
+                for l_inlines in para_lines {
                     let atoms = tokenize_inlines(cx.text(), l_inlines, fs, false, style);
                     let wrapped = wrap_atoms(atoms, max_w_limit, fs);
                     let (_w, next_y) = draw_wrapped_lines(cx, &wrapped, 0.0, y, box_w, fs, style);
                     y = next_y;
-                    if li + 1 < para_lines.len() {
-                        y += line_gap;
-                    }
                 }
             }
             Block::DisplayMath { latex } => {
-                let m_fs = fs * 1.15;
-                let m = latex::measure_latex(cx.text(), latex, m_fs, true, &style.font_family);
+                let m = latex::measure_latex(cx.text(), latex, fs, true, &style.font_family);
                 let x = ((box_w - m.width) * 0.5).max(0.0);
-                let baseline_y = y + fs * 0.1 + m.ascent;
+                let baseline_y = y + m.ascent;
                 latex::draw_latex(
                     cx,
                     latex,
                     x,
                     baseline_y,
-                    m_fs,
+                    fs,
                     true,
                     style.color,
                     &style.font_family,
                 );
-                y += m.height() + fs * 0.2;
+                y += m.height();
             }
             Block::CodeBlock { code } => {
                 let pad = fs * 0.4;
@@ -1422,7 +1399,7 @@ pub fn draw_markdown(
                 let indent = fs * 0.85;
                 let avail = (max_w_limit - indent).max(fs * 2.0);
                 let start_y = y;
-                for (li, l_inlines) in lines.iter().enumerate() {
+                for l_inlines in lines {
                     let atoms = tokenize_inlines(cx.text(), l_inlines, fs, false, style);
                     let wrapped = wrap_atoms(atoms, avail, fs);
                     let (_w, next_y) = draw_wrapped_lines(
@@ -1435,9 +1412,6 @@ pub fn draw_markdown(
                         style,
                     );
                     y = next_y;
-                    if li + 1 < lines.len() {
-                        y += fs * 0.2;
-                    }
                 }
                 let bar_color = piet::Color::rgba8(120, 120, 140, 140);
                 cx.fill(Rect::new(fs * 0.15, start_y, fs * 0.32, y), &bar_color);
@@ -1864,5 +1838,31 @@ let x = 1;
             let mut piet_cx = piet_cairo::CairoRenderContext::new(&cx);
             let _ = draw_markdown(&mut piet_cx, v, &style);
         }
+    }
+
+    #[test]
+    fn latex_and_markdown_match_plain_font_size_and_line_height() {
+        let mut text = piet_cairo::CairoText::new();
+        let style = TextStyle::default();
+        let sample = "Zeile 1\nZeile 2\nZeile 3".to_string();
+        let plain_size = style
+            .untransformed_size(&mut text, sample.clone())
+            .expect("plain size");
+        let md_size = measure_markdown(&mut text, &sample, &style);
+        assert!(
+            (md_size.y - plain_size.y).abs() < 6.0,
+            "markdown height ({}) should match plain font line height ({})",
+            md_size.y,
+            plain_size.y
+        );
+
+        let inline_math = measure_markdown(&mut text, "$x$", &style);
+        let display_math = measure_markdown(&mut text, "$$x$$", &style);
+        assert!(
+            (display_math.y - inline_math.y).abs() < 2.0,
+            "display math height ({}) should use exact font size like inline math ({})",
+            display_math.y,
+            inline_math.y
+        );
     }
 }

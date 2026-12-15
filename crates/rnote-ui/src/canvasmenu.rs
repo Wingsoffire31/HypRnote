@@ -162,6 +162,12 @@ impl RnCanvasMenu {
 
     pub(crate) fn refresh_page_indicator(&self, current: usize, total: usize) {
         let imp = self.imp();
+        if imp.current_page.get() == current
+            && imp.total_pages.get() == total
+            && !imp.page_total_label.text().is_empty()
+        {
+            return;
+        }
         imp.current_page.set(current);
         imp.total_pages.set(total);
         imp.page_total_label.set_text(&format!("/ {total}"));

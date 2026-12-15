@@ -197,6 +197,7 @@ impl StrokeStore {
     }
 
     /// Collect all stroke bounds for the given keys.
+    #[allow(unused)]
     pub(crate) fn strokes_bounds(&self, keys: &[StrokeKey]) -> Vec<Aabb> {
         keys.iter()
             .filter_map(|&key| Some(self.stroke_components.get(key)?.bounds()))

@@ -35,17 +35,106 @@ const DEFAULT_MODELS: &[&str] = &[
     "mistralai/mistral-small-3.1-24b-instruct:free",
 ];
 
+/// Token-efficient Google Gemini models: lightweight Flash-Lite / Flash web-app models first.
+const DEFAULT_GEMINI_MODELS: &[&str] = &[
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+];
+
 const MAX_TOOL_ROUNDS: usize = 10;
+const TOKEN_SAVER_TOOL_ROUNDS: usize = 4;
 const MAX_OPENROUTER_PAYLOAD_BYTES: usize = 7_500_000;
 const MAX_TOOL_RESULT_TRIM_CHARS: usize = 120_000;
 const MAX_HTTP_RETRIES: usize = 3;
 const RETRY_BASE_DELAY_MS: u64 = 2000;
 /// Keep the note context and chat history inside a typical model context window.
 const MAX_CONTEXT_JSON_CHARS: usize = 16_000;
+const TOKEN_SAVER_CONTEXT_JSON_CHARS: usize = 4_000;
 const MAX_HISTORY_MESSAGES: usize = 12;
+const TOKEN_SAVER_HISTORY_MESSAGES: usize = 6;
 const MAX_HISTORY_STRING_CHARS: usize = 4_000;
 /// Vision models bill images by resolution; handwriting stays legible at this size.
 const MAX_PAGE_IMAGE_DIM: u32 = 1600;
+const TOKEN_SAVER_PAGE_IMAGE_DIM: u32 = 1024;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum AiProvider {
+    #[default]
+    OpenRouter,
+    Gemini,
+}
+
+impl AiProvider {
+    pub(crate) fn chat_completions_url(&self) -> &'static str {
+        match self {
+            Self::OpenRouter => "https://openrouter.ai/api/v1/chat/completions",
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        }
+    }
+
+    pub(crate) fn models_url(&self) -> &'static str {
+        match self {
+            Self::OpenRouter => "https://openrouter.ai/api/v1/models",
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta/openai/models",
+        }
+    }
+
+    pub(crate) fn default_models(&self) -> &'static [&'static str] {
+        match self {
+            Self::OpenRouter => DEFAULT_MODELS,
+            Self::Gemini => DEFAULT_GEMINI_MODELS,
+        }
+    }
+
+    pub(crate) fn display_name(&self) -> &'static str {
+        match self {
+            Self::OpenRouter => "OpenRouter",
+            Self::Gemini => "Google Gemini",
+        }
+    }
+}
+
+/// Decides whether a prompt actually needs notebook/CLI function-calling tools.
+/// In Token-Sparmodus this avoids sending the ~3,000-token tool schema on normal questions
+/// or Lasso crops that already contain the image.
+pub(crate) fn prompt_needs_note_tools(prompt: &str, has_selection_image: bool) -> bool {
+    let lower = prompt.to_lowercase();
+    let explicit_tool_keywords = [
+        "rnote_",
+        "page_index",
+        "html-animation",
+        "html animation",
+        "inhaltsverzeichnis",
+        "seite ",
+        "seiten ",
+        "seitenbereich",
+        "ganzen heft",
+        "ganzes heft",
+        "einfügen",
+        "einfuegen",
+        "zeichne",
+        "schreib",
+        "diagramm erstellen",
+        "diagramm einfügen",
+        "skizze",
+        "auf seite",
+    ];
+    if explicit_tool_keywords.iter().any(|k| lower.contains(k)) {
+        return true;
+    }
+    if !has_selection_image
+        && ["heft", "notizbuch", "pdf", "handschrift", "zusammenfassung", "zusammenfassen"]
+            .iter()
+            .any(|k| lower.contains(k))
+    {
+        return true;
+    }
+    false
+}
 
 /// Recursively caps arrays and strings in a JSON value.
 fn trim_json_value(value: &mut serde_json::Value, max_items: usize, max_string: usize) {
@@ -73,8 +162,18 @@ fn trim_json_value(value: &mut serde_json::Value, max_items: usize, max_string: 
 
 /// Downscales a rendered page to a compact color PNG so it costs fewer vision
 /// tokens while preserving pen/highlighter colors and legibility.
+#[cfg_attr(not(test), allow(dead_code))]
 fn compact_page_image(bytes: Vec<u8>) -> Option<Vec<u8>> {
     compact_page_image_with_max(bytes, MAX_PAGE_IMAGE_DIM, false)
+}
+
+fn compact_page_image_for_mode(bytes: Vec<u8>, token_saver: bool) -> Option<Vec<u8>> {
+    let max_dim = if token_saver {
+        TOKEN_SAVER_PAGE_IMAGE_DIM
+    } else {
+        MAX_PAGE_IMAGE_DIM
+    };
+    compact_page_image_with_max(bytes, max_dim, false)
 }
 
 fn compact_page_image_with_max(
@@ -138,11 +237,19 @@ fn trim_history_value(value: &mut serde_json::Value, max_items: usize, max_strin
 
 /// Keeps complete assistant/tool turns instead of cutting between a tool
 /// message and its preceding `tool_calls` block.
+#[cfg_attr(not(test), allow(dead_code))]
 fn select_history_window(history: &[serde_json::Value]) -> Vec<serde_json::Value> {
-    if history.len() <= MAX_HISTORY_MESSAGES {
+    select_history_window_max(history, MAX_HISTORY_MESSAGES)
+}
+
+fn select_history_window_max(
+    history: &[serde_json::Value],
+    max_messages: usize,
+) -> Vec<serde_json::Value> {
+    if history.len() <= max_messages {
         return history.to_vec();
     }
-    let mut start = history.len() - MAX_HISTORY_MESSAGES;
+    let mut start = history.len() - max_messages;
     while start < history.len()
         && history[start]
             .get("role")
@@ -184,7 +291,7 @@ fn sanitize_history_images(value: &mut serde_json::Value) {
 /// Builds a fast, bounded summary of the active note for the system prompt.
 /// Avoids serializing all strokes across large notebooks; only includes document
 /// metadata and a small page window around the current viewport.
-fn compact_context_json(appwindow: &RnAppWindow) -> Option<String> {
+fn compact_context_json(appwindow: &RnAppWindow, max_chars: usize) -> Option<String> {
     let canvas = appwindow.active_tab_canvas()?;
     let engine_ref = canvas.try_engine_ref().ok()?;
     let (current_page, total_pages) = engine_ref.current_page_info();
@@ -227,44 +334,74 @@ fn compact_context_json(appwindow: &RnAppWindow) -> Option<String> {
     }
 
     let json = value.to_string();
-    if json.chars().count() <= MAX_CONTEXT_JSON_CHARS {
+    if json.chars().count() <= max_chars {
         return Some(json);
     }
 
     trim_json_value(&mut value, 10, 160);
-    Some(
-        value
-            .to_string()
-            .chars()
-            .take(MAX_CONTEXT_JSON_CHARS)
-            .collect(),
-    )
+    Some(value.to_string().chars().take(max_chars).collect())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct AiChatConfig {
     #[serde(default)]
+    pub(crate) provider: AiProvider,
+    #[serde(default)]
     pub(crate) api_key: String,
     #[serde(default = "default_model")]
     pub(crate) model: String,
+    #[serde(default)]
+    pub(crate) gemini_api_key: String,
+    #[serde(default = "default_gemini_model")]
+    pub(crate) gemini_model: String,
     #[serde(default = "default_include_context")]
     pub(crate) include_context: bool,
+    #[serde(default = "default_token_saver")]
+    pub(crate) token_saver: bool,
 }
 
 fn default_model() -> String {
     DEFAULT_MODELS[0].to_string()
 }
 
+fn default_gemini_model() -> String {
+    DEFAULT_GEMINI_MODELS[0].to_string()
+}
+
 fn default_include_context() -> bool {
     true
+}
+
+fn default_token_saver() -> bool {
+    true
+}
+
+impl AiChatConfig {
+    pub(crate) fn active_api_key(&self) -> &str {
+        match self.provider {
+            AiProvider::OpenRouter => &self.api_key,
+            AiProvider::Gemini => &self.gemini_api_key,
+        }
+    }
+
+    pub(crate) fn active_model(&self) -> &str {
+        match self.provider {
+            AiProvider::OpenRouter => &self.model,
+            AiProvider::Gemini => &self.gemini_model,
+        }
+    }
 }
 
 impl Default for AiChatConfig {
     fn default() -> Self {
         Self {
+            provider: AiProvider::default(),
             api_key: String::new(),
             model: default_model(),
+            gemini_api_key: String::new(),
+            gemini_model: default_gemini_model(),
             include_context: default_include_context(),
+            token_saver: default_token_saver(),
         }
     }
 }
@@ -312,29 +449,55 @@ pub(crate) struct OpenRouterModel {
     pub(crate) name: String,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_models_response(json_str: &str) -> anyhow::Result<Vec<OpenRouterModel>> {
+    parse_models_response_for_provider(AiProvider::OpenRouter, json_str)
+}
+
+pub(crate) fn parse_models_response_for_provider(
+    provider: AiProvider,
+    json_str: &str,
+) -> anyhow::Result<Vec<OpenRouterModel>> {
     let val: serde_json::Value = serde_json::from_str(json_str)?;
     if let Some(err) = val.get("error") {
         let msg = err
             .get("message")
             .and_then(|v| v.as_str())
-            .unwrap_or("Unknown OpenRouter API error");
+            .unwrap_or("Unknown API error");
         anyhow::bail!("{msg}");
     }
     let arr = val
         .get("data")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow::anyhow!("Missing 'data' array in OpenRouter models response"))?;
+        .ok_or_else(|| anyhow::anyhow!("Missing 'data' array in models response"))?;
     let mut models: Vec<OpenRouterModel> = arr
         .iter()
         .filter_map(|item| {
-            let id = item.get("id").and_then(|v| v.as_str())?.to_string();
+            let raw_id = item.get("id").and_then(|v| v.as_str())?;
+            let id = match provider {
+                AiProvider::Gemini => raw_id.strip_prefix("models/").unwrap_or(raw_id),
+                AiProvider::OpenRouter => raw_id,
+            };
+            if provider == AiProvider::Gemini {
+                let lower = id.to_ascii_lowercase();
+                let is_chat = (lower.contains("gemini") || lower.contains("gemma"))
+                    && !lower.contains("embedding")
+                    && !lower.contains("imagen")
+                    && !lower.contains("veo")
+                    && !lower.contains("aqa");
+                if !is_chat {
+                    return None;
+                }
+            }
             let name = item
                 .get("name")
                 .and_then(|v| v.as_str())
-                .unwrap_or(&id)
+                .unwrap_or(id)
                 .to_string();
-            Some(OpenRouterModel { id, name })
+            Some(OpenRouterModel {
+                id: id.to_string(),
+                name,
+            })
         })
         .collect();
     models.sort_by(|a, b| a.id.cmp(&b.id));
@@ -473,7 +636,7 @@ fn split_http_status(raw: &str) -> (Option<u16>, &str) {
     (None, raw)
 }
 
-fn fetch_models_http(api_key: &str) -> anyhow::Result<Vec<OpenRouterModel>> {
+fn fetch_models_http(provider: AiProvider, api_key: &str) -> anyhow::Result<Vec<OpenRouterModel>> {
     let mut cmd = Command::new("curl");
     cmd.arg("-sS")
         .arg("-m")
@@ -489,7 +652,7 @@ fn fetch_models_http(api_key: &str) -> anyhow::Result<Vec<OpenRouterModel>> {
     } else {
         None
     };
-    cmd.arg("https://openrouter.ai/api/v1/models");
+    cmd.arg(provider.models_url());
     let out = cmd.output()?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -506,11 +669,11 @@ fn fetch_models_http(api_key: &str) -> anyhow::Result<Vec<OpenRouterModel>> {
                 .and_then(|e| e.get("message"))
                 .and_then(|m| m.as_str())
         {
-            anyhow::bail!("OpenRouter HTTP {code}: {msg}");
+            anyhow::bail!("{} HTTP {code}: {msg}", provider.display_name());
         }
-        anyhow::bail!("OpenRouter HTTP {code}");
+        anyhow::bail!("{} HTTP {code}", provider.display_name());
     }
-    parse_models_response(body)
+    parse_models_response_for_provider(provider, body)
 }
 
 #[derive(Debug)]
@@ -571,7 +734,8 @@ fn trim_history_for_payload_limit(history: &mut [serde_json::Value]) -> bool {
     changed
 }
 
-fn post_openrouter_chat_http(
+fn post_chat_http(
+    provider: AiProvider,
     api_key: &str,
     payload_bytes: &[u8],
     timeout_secs: &str,
@@ -584,8 +748,8 @@ fn post_openrouter_chat_http(
     let auth_cfg = write_curl_auth_config(api_key)
         .map_err(|e| ChatRequestError::NonRetryable(e.to_string()))?;
 
-    let mut child = Command::new("curl")
-        .arg("-sS")
+    let mut cmd = Command::new("curl");
+    cmd.arg("-sS")
         .arg("--http1.1")
         .arg("--connect-timeout")
         .arg("15")
@@ -600,14 +764,17 @@ fn post_openrouter_chat_http(
         .arg("-H")
         .arg("Content-Type: application/json")
         .arg("-H")
-        .arg("Expect:")
-        .arg("-H")
-        .arg("HTTP-Referer: https://github.com/flxzt/rnote")
-        .arg("-H")
-        .arg("X-Title: HyprNote")
+        .arg("Expect:");
+    if provider == AiProvider::OpenRouter {
+        cmd.arg("-H")
+            .arg("HTTP-Referer: https://github.com/flxzt/rnote")
+            .arg("-H")
+            .arg("X-Title: HyprNote");
+    }
+    let mut child = cmd
         .arg("-d")
         .arg("@-")
-        .arg("https://openrouter.ai/api/v1/chat/completions")
+        .arg(provider.chat_completions_url())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -689,8 +856,8 @@ fn post_openrouter_chat_http(
                     .map(|s| s.to_string())
             });
         let full_msg = match msg {
-            Some(m) => format!("OpenRouter HTTP {code}: {m}"),
-            None => format!("OpenRouter HTTP {code}"),
+            Some(m) => format!("{} HTTP {code}: {m}", provider.display_name()),
+            None => format!("{} HTTP {code}", provider.display_name()),
         };
         if matches!(code, 401 | 403) {
             return Err(ChatRequestError::NonRetryable(full_msg));
@@ -702,10 +869,12 @@ fn post_openrouter_chat_http(
 }
 
 fn send_chat_completion_http(
+    provider: AiProvider,
     api_key: &str,
     model: &str,
     messages: &[serde_json::Value],
     tools: Option<&serde_json::Value>,
+    token_saver: bool,
     cancel_flag: &AtomicBool,
 ) -> Result<ChatCompletionResponse, ChatRequestError> {
     if cancel_flag.load(Ordering::Relaxed) {
@@ -716,11 +885,14 @@ fn send_chat_completion_http(
         "model": model,
         "messages": messages,
     });
-    if let Some(tools) = tools
-        && let Some(map) = payload.as_object_mut()
-    {
-        map.insert("tools".to_string(), tools.clone());
-        map.insert("tool_choice".to_string(), serde_json::json!("auto"));
+    if let Some(map) = payload.as_object_mut() {
+        if let Some(tools) = tools {
+            map.insert("tools".to_string(), tools.clone());
+            map.insert("tool_choice".to_string(), serde_json::json!("auto"));
+        }
+        if provider == AiProvider::Gemini && token_saver {
+            map.insert("reasoning_effort".to_string(), serde_json::json!("low"));
+        }
     }
     let payload_bytes = serde_json::to_vec(&payload)
         .map_err(|e| ChatRequestError::NonRetryable(e.to_string()))?;
@@ -731,7 +903,7 @@ fn send_chat_completion_http(
         });
     }
 
-    post_openrouter_chat_http(api_key, &payload_bytes, "180", cancel_flag)
+    post_chat_http(provider, api_key, &payload_bytes, "180", cancel_flag)
 }
 
 /// Compresses and base64-encodes a selection PNG crop off the main thread.
@@ -890,9 +1062,11 @@ pub(crate) fn parse_vision_index_response(
 }
 
 pub(crate) fn index_page_with_vision_http(
+    provider: AiProvider,
     api_key: &str,
     model: &str,
     page_png_bytes: Vec<u8>,
+    token_saver: bool,
     cancel_flag: &AtomicBool,
 ) -> Result<(String, Vec<rnote_engine::engine::import::ExtractedWord>), String> {
     use base64::Engine as _;
@@ -900,7 +1074,8 @@ pub(crate) fn index_page_with_vision_http(
     if cancel_flag.load(Ordering::Relaxed) {
         return Err("Abgebrochen".to_string());
     }
-    let compacted = compact_page_image_with_max(page_png_bytes, 1400, false)
+    let max_dim = if token_saver { 1024 } else { 1400 };
+    let compacted = compact_page_image_with_max(page_png_bytes, max_dim, false)
         .ok_or_else(|| "Seitenbild konnte nicht komprimiert werden.".to_string())?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(compacted);
 
@@ -915,12 +1090,18 @@ pub(crate) fn index_page_with_vision_http(
             ]
         }),
     ];
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "model": model,
         "messages": msgs,
     });
+    if provider == AiProvider::Gemini
+        && token_saver
+        && let Some(map) = payload.as_object_mut()
+    {
+        map.insert("reasoning_effort".to_string(), serde_json::json!("low"));
+    }
     let payload_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-    let resp = post_openrouter_chat_http(api_key, &payload_bytes, "90", cancel_flag)
+    let resp = post_chat_http(provider, api_key, &payload_bytes, "90", cancel_flag)
         .map_err(|e| e.to_string())?;
     let content = resp.content.unwrap_or_default();
     Ok(parse_vision_index_response(&content))
@@ -943,6 +1124,8 @@ mod imp {
         pub(crate) cancel_flag: RefCell<Option<Arc<AtomicBool>>>,
         pub(crate) model_ids: RefCell<Vec<String>>,
         pub(crate) syncing_model: Cell<bool>,
+        pub(crate) syncing_provider: Cell<bool>,
+        pub(crate) last_page_indicator: Cell<(usize, usize)>,
 
         pub(crate) settings_revealer: Revealer,
         pub(crate) summary_revealer: Revealer,
@@ -952,8 +1135,10 @@ mod imp {
         pub(crate) page_total_label: Label,
         pub(crate) summary_from_entry: Entry,
         pub(crate) summary_to_entry: Entry,
+        pub(crate) provider_dropdown: DropDown,
         pub(crate) api_key_entry: PasswordEntry,
         pub(crate) include_context_check: CheckButton,
+        pub(crate) token_saver_check: CheckButton,
         pub(crate) model_dropdown: DropDown,
         pub(crate) refresh_models_btn: Button,
         pub(crate) messages_box: GtkBox,
@@ -980,6 +1165,8 @@ mod imp {
                 cancel_flag: RefCell::new(None),
                 model_ids: RefCell::new(DEFAULT_MODELS.iter().map(|s| s.to_string()).collect()),
                 syncing_model: Cell::new(false),
+                syncing_provider: Cell::new(false),
+                last_page_indicator: Cell::new((0, 0)),
 
                 settings_revealer: Revealer::new(),
                 summary_revealer: Revealer::new(),
@@ -989,8 +1176,12 @@ mod imp {
                 page_total_label: Label::new(Some("/ 1")),
                 summary_from_entry: Entry::new(),
                 summary_to_entry: Entry::new(),
+                provider_dropdown: DropDown::from_strings(&["OpenRouter", "Google Gemini"]),
                 api_key_entry: PasswordEntry::new(),
                 include_context_check: CheckButton::with_label(&gettext("Include note context")),
+                token_saver_check: CheckButton::with_label(
+                    "Token-Sparmodus (kompakt, Tools nur bei Bedarf)",
+                ),
                 model_dropdown: DropDown::new(None::<StringList>, None::<gtk4::Expression>),
                 refresh_models_btn: Button::from_icon_name("view-refresh-symbolic"),
                 messages_box: GtkBox::new(Orientation::Vertical, 8),
@@ -1083,7 +1274,7 @@ impl RnAiChatPanel {
 
         let settings_btn = ToggleButton::new();
         settings_btn.set_icon_name("emblem-system-symbolic");
-        settings_btn.set_tooltip_text(Some(&gettext("OpenRouter Settings")));
+        settings_btn.set_tooltip_text(Some("KI-Einstellungen (OpenRouter / Google Gemini)"));
         settings_btn.add_css_class("flat");
 
         header.append(&title);
@@ -1092,24 +1283,34 @@ impl RnAiChatPanel {
         header.append(&settings_btn);
         self.append(&header);
 
-        // Collapsible settings section (API key + include context)
+        // Collapsible settings section (Provider + API key + Token-Sparmodus + include context)
         let settings_box = GtkBox::new(Orientation::Vertical, 6);
         settings_box.set_margin_start(10);
         settings_box.set_margin_end(10);
         settings_box.set_margin_bottom(8);
 
-        let key_label = Label::new(Some(&gettext("OpenRouter API Key")));
+        let provider_row = GtkBox::new(Orientation::Horizontal, 6);
+        let provider_lbl = Label::new(Some("Anbieter:"));
+        provider_lbl.add_css_class("caption");
+        imp.provider_dropdown.set_hexpand(true);
+        provider_row.append(&provider_lbl);
+        provider_row.append(&imp.provider_dropdown);
+
+        let key_label = Label::new(Some("API-Key"));
         key_label.set_xalign(0.0);
         key_label.add_css_class("caption");
         imp.api_key_entry.set_show_peek_icon(true);
         imp.api_key_entry.set_hexpand(true);
         imp.include_context_check.set_active(true);
+        imp.token_saver_check.set_active(true);
 
         let save_key_btn = Button::with_label(&gettext("Save Key"));
         save_key_btn.set_halign(Align::End);
 
+        settings_box.append(&provider_row);
         settings_box.append(&key_label);
         settings_box.append(&imp.api_key_entry);
+        settings_box.append(&imp.token_saver_check);
         settings_box.append(&imp.include_context_check);
         settings_box.append(&save_key_btn);
 
@@ -1458,21 +1659,88 @@ impl RnAiChatPanel {
         composer.append(&imp.stop_btn);
         self.append(&composer);
 
-        // Load config and populate models
+        // Load config and populate provider/models
         let cfg = load_config_from(&default_config_path());
-        imp.api_key_entry.set_text(&cfg.api_key);
+        imp.syncing_provider.set(true);
+        imp.provider_dropdown.set_selected(match cfg.provider {
+            AiProvider::OpenRouter => 0,
+            AiProvider::Gemini => 1,
+        });
+        imp.syncing_provider.set(false);
+        imp.api_key_entry.set_text(cfg.active_api_key());
+        imp.api_key_entry.set_placeholder_text(Some(match cfg.provider {
+            AiProvider::OpenRouter => "OpenRouter API Key (sk-or-...)",
+            AiProvider::Gemini => "Google Gemini API Key (AIza...)",
+        }));
         imp.include_context_check.set_active(cfg.include_context);
-        if cfg.api_key.trim().is_empty() {
+        imp.token_saver_check.set_active(cfg.token_saver);
+        if cfg.active_api_key().trim().is_empty() {
             settings_btn.set_active(true);
         }
-        let initial_model = cfg.model.clone();
+        let initial_provider = cfg.provider;
+        let initial_model = cfg.active_model().to_string();
         *imp.config.borrow_mut() = cfg;
         self.set_models_list(
-            DEFAULT_MODELS.iter().map(|s| s.to_string()).collect(),
+            initial_provider
+                .default_models()
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             &initial_model,
         );
 
         // Signal wiring
+        imp.provider_dropdown.connect_selected_notify(clone!(
+            #[weak(rename_to = panel)]
+            self,
+            #[weak]
+            settings_btn,
+            move |dd| {
+                let imp = panel.imp();
+                if imp.syncing_provider.get() {
+                    return;
+                }
+                let old_provider = imp.config.borrow().provider;
+                let new_provider = if dd.selected() == 1 {
+                    AiProvider::Gemini
+                } else {
+                    AiProvider::OpenRouter
+                };
+                if new_provider == old_provider {
+                    return;
+                }
+                // Persist edits on the previous provider before switching.
+                panel.save_current_config();
+
+                let (new_key, new_model) = {
+                    let mut cfg = imp.config.borrow_mut();
+                    cfg.provider = new_provider;
+                    (
+                        cfg.active_api_key().to_string(),
+                        cfg.active_model().to_string(),
+                    )
+                };
+                imp.api_key_entry.set_text(&new_key);
+                imp.api_key_entry.set_placeholder_text(Some(match new_provider {
+                    AiProvider::OpenRouter => "OpenRouter API Key (sk-or-...)",
+                    AiProvider::Gemini => "Google Gemini API Key (AIza...)",
+                }));
+                panel.set_models_list(
+                    new_provider
+                        .default_models()
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    &new_model,
+                );
+                if new_key.trim().is_empty() {
+                    settings_btn.set_active(true);
+                }
+                panel.save_current_config();
+                panel.set_status(&format!("Anbieter: {}", new_provider.display_name()));
+            }
+        ));
+
         save_key_btn.connect_clicked(clone!(
             #[weak(rename_to = panel)]
             self,
@@ -1481,11 +1749,20 @@ impl RnAiChatPanel {
             move |_| {
                 panel.save_current_config();
                 settings_btn.set_active(false);
-                panel.set_status(&gettext("Saved OpenRouter settings."));
+                let name = panel.imp().config.borrow().provider.display_name();
+                panel.set_status(&format!("{name}-Einstellungen gespeichert."));
             }
         ));
 
         imp.include_context_check.connect_toggled(clone!(
+            #[weak(rename_to = panel)]
+            self,
+            move |_| {
+                panel.save_current_config();
+            }
+        ));
+
+        imp.token_saver_check.connect_toggled(clone!(
             #[weak(rename_to = panel)]
             self,
             move |_| {
@@ -1555,10 +1832,15 @@ impl RnAiChatPanel {
         imp.input_view.add_controller(key_ctrl);
     }
 
-    pub(crate) fn current_api_config(&self) -> (String, String) {
+    pub(crate) fn current_api_config(&self) -> (AiProvider, String, String, bool) {
         self.save_current_config();
         let cfg = self.imp().config.borrow();
-        (cfg.api_key.clone(), cfg.model.clone())
+        (
+            cfg.provider,
+            cfg.active_api_key().to_string(),
+            cfg.active_model().to_string(),
+            cfg.token_saver,
+        )
     }
 
     pub(crate) fn init(&self, appwindow: &RnAppWindow) {
@@ -1588,27 +1870,41 @@ impl RnAiChatPanel {
 
     pub(crate) fn refresh_page_indicator(&self, current: usize, total: usize) {
         let imp = self.imp();
+        if imp.last_page_indicator.get() == (current, total) {
+            return;
+        }
         imp.page_total_label.set_text(&format!("/ {total}"));
         if !imp.page_entry.has_focus() {
             imp.page_entry.set_text(&current.to_string());
+            imp.last_page_indicator.set((current, total));
         }
     }
 
     fn save_current_config(&self) {
         let imp = self.imp();
+        let mut cfg = imp.config.borrow().clone();
+        let provider = cfg.provider;
         let selected_idx = imp.model_dropdown.selected() as usize;
         let selected_model = imp
             .model_ids
             .borrow()
             .get(selected_idx)
             .cloned()
-            .unwrap_or_else(default_model);
+            .unwrap_or_else(|| provider.default_models()[0].to_string());
+        let entered_key = imp.api_key_entry.text().to_string();
+        match provider {
+            AiProvider::OpenRouter => {
+                cfg.api_key = entered_key;
+                cfg.model = selected_model;
+            }
+            AiProvider::Gemini => {
+                cfg.gemini_api_key = entered_key;
+                cfg.gemini_model = selected_model;
+            }
+        }
+        cfg.include_context = imp.include_context_check.is_active();
+        cfg.token_saver = imp.token_saver_check.is_active();
 
-        let cfg = AiChatConfig {
-            api_key: imp.api_key_entry.text().to_string(),
-            model: selected_model,
-            include_context: imp.include_context_check.is_active(),
-        };
         *imp.config.borrow_mut() = cfg.clone();
         if let Err(e) = save_config_to(&default_config_path(), &cfg) {
             error!("Failed to save AI chat config: {e:?}");
@@ -1621,7 +1917,12 @@ impl RnAiChatPanel {
             ids.insert(0, selected.to_string());
         }
         if ids.is_empty() {
-            ids = DEFAULT_MODELS.iter().map(|s| s.to_string()).collect();
+            let provider = imp.config.borrow().provider;
+            ids = provider
+                .default_models()
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
         }
         imp.syncing_model.set(true);
         let str_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
@@ -1733,8 +2034,8 @@ impl RnAiChatPanel {
         }
         *self.imp().attached_selection_image.borrow_mut() = Some((b64, compacted));
         self.imp().attachment_box.set_visible(true);
-        if !is_vision_model(&self.imp().config.borrow().model) {
-            self.set_status("Hinweis: Aktuelles Modell ist ggf. ohne Vision — für Bildanalyse z. B. VL/Gemini/GPT-4o wählen.");
+        if !is_vision_model(self.imp().config.borrow().active_model()) {
+            self.set_status("Hinweis: Aktuelles Modell ist ggf. ohne Vision — für Bildanalyse z. B. Gemini Flash / VL / GPT-4o wählen.");
         }
         self.imp().input_view.grab_focus();
     }
@@ -1837,14 +2138,20 @@ impl RnAiChatPanel {
 
     fn refresh_models(&self) {
         self.save_current_config();
-        let api_key = self.imp().config.borrow().api_key.clone();
-        let current_model = self.imp().config.borrow().model.clone();
+        let (provider, api_key, current_model) = {
+            let cfg = self.imp().config.borrow();
+            (
+                cfg.provider,
+                cfg.active_api_key().to_string(),
+                cfg.active_model().to_string(),
+            )
+        };
         self.imp().refresh_models_btn.set_sensitive(false);
-        self.set_status(&gettext("Fetching OpenRouter models..."));
+        self.set_status(&format!("Lade {} Modelle...", provider.display_name()));
 
         let panel_weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let res = blocking::unblock(move || fetch_models_http(&api_key)).await;
+            let res = blocking::unblock(move || fetch_models_http(provider, &api_key)).await;
             let Some(panel) = panel_weak.upgrade() else {
                 return;
             };
@@ -1854,7 +2161,10 @@ impl RnAiChatPanel {
                     let count = models.len();
                     let ids: Vec<String> = models.into_iter().map(|m| m.id).collect();
                     panel.set_models_list(ids, &current_model);
-                    panel.set_status(&format!("Loaded {count} OpenRouter models."));
+                    panel.set_status(&format!(
+                        "{count} {} Modelle geladen.",
+                        provider.display_name()
+                    ));
                 }
                 Err(e) => {
                     panel.set_status(&format!("Failed to load models: {e}"));
@@ -1889,9 +2199,15 @@ impl RnAiChatPanel {
         }
         self.save_current_config();
         let cfg = imp.config.borrow().clone();
-        if cfg.api_key.trim().is_empty() {
+        let provider = cfg.provider;
+        let active_key = cfg.active_api_key().to_string();
+        let active_model = cfg.active_model().to_string();
+        if active_key.trim().is_empty() {
             imp.settings_revealer.set_reveal_child(true);
-            self.set_status(&gettext("Please enter your OpenRouter API key first."));
+            self.set_status(&format!(
+                "Bitte zuerst deinen {}-API-Key eingeben.",
+                provider.display_name()
+            ));
             return false;
         }
 
@@ -1903,6 +2219,9 @@ impl RnAiChatPanel {
         let attached_selection = imp.attached_selection_image.borrow_mut().take();
         imp.attachment_picture.set_paintable(None::<&gdk::Texture>);
         imp.attachment_box.set_visible(false);
+
+        let token_saver = cfg.token_saver;
+        let use_tools = !token_saver || prompt_needs_note_tools(&prompt, attached_selection.is_some());
 
         self.set_busy_ui(true);
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1925,7 +2244,12 @@ impl RnAiChatPanel {
             .push(serde_json::json!({"role": "user", "content": prompt}));
 
         let context_json = if cfg.include_context {
-            compact_context_json(&appwindow)
+            let max_ctx = if token_saver {
+                TOKEN_SAVER_CONTEXT_JSON_CHARS
+            } else {
+                MAX_CONTEXT_JSON_CHARS
+            };
+            compact_context_json(&appwindow, max_ctx)
         } else {
             None
         };
@@ -1934,15 +2258,37 @@ impl RnAiChatPanel {
         let panel_weak = self.downgrade();
         glib::spawn_future_local(async move {
             const BASE_SYS_PROMPT: &str = "You are HypRnote's built-in AI assistant, specialized in 4 core tasks:\n1. **Summarizing (Zusammenfassen):** Give clear, structured summaries (key points, formulas, definitions) of the requested page(s) or topic — across PDFs, typed text, diagrams, and handwriting.\n2. **HTML Animations (HTML-Animationen):** Create interactive/animated diagrams and visualizations with `rnote_add_html_graphic` / `rnote_update_html_graphic` (`animated: true`, clean CSS/JS, high contrast, explicit `width`/`height` placed in free space without overlapping existing strokes).\n3. **Handwriting & Visual Page Reading (Handschrift, PDFs & Schaubilder):** Use `rnote_render_page` (`page_index` is 0-based = `current_page - 1`) to visually read handwriting, imported PDFs, diagrams, and charts directly. NEVER call `rnote_read_page` or `rnote_grep_pages` to read handwriting, imported PDFs, or diagrams (they only contain raw SVG paths/base64). Use `bitmap_scalefactor: 1.0` by default (or `1.5` when handwriting is small or hard to read), batch 2–3 `rnote_render_page` calls in one turn, and write the summary as soon as the rendered page images arrive. NEVER guess, invent, or hallucinate unreadable handwriting or text — if something is illegible, say so clearly or re-render at `1.5`.\n4. **Study Tips (Tipps):** Provide concise, practical learning tips, corrections, and exam hints when helpful.\n\nEfficiency rules:\n- Answer directly if the provided context (`current_page`, `total_pages`, `nearby_pages`) already has what you need.\n- Never repeat the same read tool call with identical arguments.\n- Reply in the user's language (German if the user writes German).";
-            let tools = rnote_engine::mcp::openai_tools_schema();
+            const COMPACT_SYS_PROMPT: &str = "You are HypRnote's AI study assistant (summaries, explanations, handwriting/PDF help, study tips). Be concise, accurate, and reply in the user's language (German if asked in German). Never invent unreadable handwriting. Use notebook tools only when needed.";
+            let base_prompt = if token_saver {
+                COMPACT_SYS_PROMPT
+            } else {
+                BASE_SYS_PROMPT
+            };
+            let tools = if use_tools {
+                Some(rnote_engine::mcp::openai_tools_schema())
+            } else {
+                None
+            };
             let first_round_sys_prompt = context_json.as_ref().map(|ctx| {
-                format!("{BASE_SYS_PROMPT}\n\nCurrent active note state (JSON):\n{ctx}")
+                format!("{base_prompt}\n\nNote state (JSON):\n{ctx}")
             });
+            let max_rounds = if !use_tools {
+                1
+            } else if token_saver {
+                TOKEN_SAVER_TOOL_ROUNDS
+            } else {
+                MAX_TOOL_ROUNDS
+            };
+            let history_limit = if token_saver {
+                TOKEN_SAVER_HISTORY_MESSAGES
+            } else {
+                MAX_HISTORY_MESSAGES
+            };
             let mut seen_read_calls: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::new();
-            for round in 0..MAX_TOOL_ROUNDS {
-                let is_final_round = round == MAX_TOOL_ROUNDS - 1;
-                let is_near_limit = round == MAX_TOOL_ROUNDS - 3;
+            for round in 0..max_rounds {
+                let is_final_round = round + 1 == max_rounds;
+                let is_near_limit = max_rounds > 3 && round + 3 == max_rounds;
                 let Some(panel) = panel_weak.upgrade() else {
                     return;
                 };
@@ -1966,16 +2312,14 @@ impl RnAiChatPanel {
                     }
                     let mut msgs = Vec::new();
                     let sys_prompt = if round == 0 {
-                        first_round_sys_prompt
-                            .as_deref()
-                            .unwrap_or(BASE_SYS_PROMPT)
+                        first_round_sys_prompt.as_deref().unwrap_or(base_prompt)
                     } else {
-                        BASE_SYS_PROMPT
+                        base_prompt
                     };
                     msgs.push(serde_json::json!({"role": "system", "content": sys_prompt}));
                     {
                         let history = panel.imp().history.borrow();
-                        for mut trimmed in select_history_window(&history) {
+                        for mut trimmed in select_history_window_max(&history, history_limit) {
                             sanitize_history_images(&mut trimmed);
                             trim_history_value(&mut trimmed, 32, MAX_HISTORY_STRING_CHARS);
                             msgs.push(trimmed);
@@ -2039,19 +2383,19 @@ impl RnAiChatPanel {
                         msgs.push(serde_json::json!({"role": "user", "content": parts}));
                     }
 
-                    let api_key = cfg.api_key.clone();
-                    let model = cfg.model.clone();
-                    let tools_clone = if is_final_round {
-                        None
+                    let api_key = active_key.clone();
+                    let model = active_model.clone();
+                    let tools_clone = if use_tools && !is_final_round {
+                        tools.clone()
                     } else {
-                        Some(tools.clone())
+                        None
                     };
-                    if is_final_round {
+                    if use_tools && is_final_round {
                         msgs.push(serde_json::json!({
                             "role": "user",
                             "content": "SYSTEM NOTICE: Tool limit reached. Stop calling tools and write your final, structured answer for the user now based on everything you have already inspected."
                         }));
-                    } else if is_near_limit {
+                    } else if use_tools && is_near_limit {
                         msgs.push(serde_json::json!({
                             "role": "user",
                             "content": "SYSTEM NOTICE: You are nearing the tool limit. Avoid extra lookups and write your answer for the user as soon as possible."
@@ -2061,10 +2405,12 @@ impl RnAiChatPanel {
 
                     let attempt_res = blocking::unblock(move || {
                         send_chat_completion_http(
+                            provider,
                             &api_key,
                             &model,
                             &msgs,
                             tools_clone.as_ref(),
+                            token_saver,
                             &cancel_clone,
                         )
                     })
@@ -2569,10 +2915,10 @@ impl RnAiChatPanel {
                                     }
                                 }
                                 Ok(args) if tc.function.name == "rnote_render_page" => {
-                                    if !is_vision_model(&cfg.model) {
+                                    if !is_vision_model(&active_model) {
                                         Err(anyhow::anyhow!(
-                                            "Selected model '{}' is text-only and cannot view rendered pages. Switch to a vision-capable model (e.g. google/gemini-2.5-flash, anthropic/claude-sonnet-4, openai/gpt-4o, or qwen/qwen2.5-vl-72b-instruct:free).",
-                                            cfg.model
+                                            "Selected model '{}' is text-only and cannot view rendered pages. Switch to a vision-capable model (e.g. gemini-3.5-flash-lite, gemini-3.6-flash, anthropic/claude-sonnet-4, openai/gpt-4o).",
+                                            active_model
                                         ))
                                     } else if let Some(page_index) =
                                         args.get("page_index").and_then(|v| v.as_u64())
@@ -2582,7 +2928,7 @@ impl RnAiChatPanel {
                                             .get("bitmap_scalefactor")
                                             .or_else(|| args.get("scale"))
                                             .and_then(|v| v.as_f64())
-                                            .unwrap_or(1.0)
+                                            .unwrap_or(if token_saver { 0.85 } else { 1.0 })
                                             .clamp(0.1, 3.0);
                                         let rx_res = match canvas_weak.upgrade() {
                                             Some(canvas) => match canvas.try_engine_ref() {
@@ -2610,7 +2956,11 @@ impl RnAiChatPanel {
                                                     Ok(Ok(bytes)) => {
                                                         let b64_res = blocking::unblock(move || {
                                                             use base64::Engine as _;
-                                                            compact_page_image(bytes).map(|compact| {
+                                                            compact_page_image_for_mode(
+                                                                bytes,
+                                                                token_saver,
+                                                            )
+                                                            .map(|compact| {
                                                                 base64::engine::general_purpose::STANDARD
                                                                     .encode(compact)
                                                             })
@@ -2774,6 +3124,7 @@ mod tests {
             api_key: "sk-or-v1-test-key".to_string(),
             model: "anthropic/claude-sonnet-4".to_string(),
             include_context: false,
+            ..Default::default()
         };
         save_config_to(&path, &cfg).expect("save config");
         let loaded = load_config_from(&path);
@@ -2989,5 +3340,50 @@ mod tests {
         let (text2, words2) = super::parse_vision_index_response(plain);
         assert!(text2.contains("Erste Zeile Handschrift"));
         assert_eq!(words2.len(), 6);
+    }
+
+    #[test]
+    fn gemini_config_defaults_and_token_saver_tool_gating() {
+        let cfg = AiChatConfig::default();
+        assert_eq!(cfg.provider, AiProvider::OpenRouter);
+        assert!(cfg.token_saver);
+        assert_eq!(cfg.gemini_model, "gemini-3.5-flash-lite");
+
+        // Legacy JSON without Gemini fields deserializes cleanly.
+        let legacy: AiChatConfig =
+            serde_json::from_str(r#"{"api_key":"k","model":"m","include_context":true}"#).unwrap();
+        assert_eq!(legacy.provider, AiProvider::OpenRouter);
+        assert!(legacy.token_saver);
+        assert_eq!(legacy.gemini_model, "gemini-3.5-flash-lite");
+
+        // Gemini model list filters non-chat entries and strips `models/`.
+        let gemini_models_json = r#"{"data":[
+            {"id":"models/gemini-3.5-flash-lite","name":"Gemini 3.5 Flash-Lite"},
+            {"id":"models/gemini-3.6-flash","name":"Gemini 3.6 Flash"},
+            {"id":"models/text-embedding-004","name":"Embedding"}
+        ]}"#;
+        let parsed = parse_models_response_for_provider(AiProvider::Gemini, gemini_models_json)
+            .expect("gemini models");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "gemini-3.5-flash-lite");
+        assert_eq!(parsed[1].id, "gemini-3.6-flash");
+
+        // Token-Sparmodus skips heavy tools on normal web/Lasso queries.
+        assert!(!prompt_needs_note_tools(
+            "Erkläre mir die Mitternachtsformel kurz.",
+            false
+        ));
+        assert!(!prompt_needs_note_tools(
+            "Fasse den markierten Ausschnitt kurz zusammen.",
+            true
+        ));
+        assert!(prompt_needs_note_tools(
+            "Erstelle dazu eine passende HTML-Animation.",
+            true
+        ));
+        assert!(prompt_needs_note_tools(
+            "Fasse Seite 3 zusammen.",
+            false
+        ));
     }
 }

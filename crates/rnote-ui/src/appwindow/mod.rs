@@ -281,27 +281,31 @@ impl RnAppWindow {
         // Ctrl+Shift+I opens the file import dialog. Use GTK's shortcut
         // manager (instead of an application accelerator or a raw key
         // controller) so it works regardless of focus and keyval case.
-        let import_trigger = gtk4::ShortcutTrigger::parse_string("<Control><Shift>i")
-            .expect("valid import shortcut trigger");
-        let import_action = gtk4::CallbackAction::new(clone!(
-            #[weak(rename_to = window)]
-            self,
-            #[upgrade_or]
-            glib::Propagation::Proceed,
-            move |_, _| {
-                dialogs::import::trigger_import(&window);
-                glib::Propagation::Stop
-            }
-        ));
-        let import_shortcut = gtk4::Shortcut::new(Some(import_trigger), Some(import_action));
         let import_controller = gtk4::ShortcutController::new();
         import_controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        import_controller.add_shortcut(import_shortcut);
+        import_controller.set_scope(gtk4::ShortcutScope::Global);
+        for trigger_str in ["<Control><Shift>i", "<Control><Shift>I"] {
+            if let Some(import_trigger) = gtk4::ShortcutTrigger::parse_string(trigger_str) {
+                let import_action = gtk4::CallbackAction::new(clone!(
+                    #[weak(rename_to = window)]
+                    self,
+                    #[upgrade_or]
+                    glib::Propagation::Proceed,
+                    move |_, _| {
+                        dialogs::import::trigger_import(&window);
+                        glib::Propagation::Stop
+                    }
+                ));
+                import_controller
+                    .add_shortcut(gtk4::Shortcut::new(Some(import_trigger), Some(import_action)));
+            }
+        }
         self.add_controller(import_controller);
 
         // Ctrl+F toggles/focuses the document-wide text search bar.
         let win_shortcuts = gtk4::ShortcutController::new();
         win_shortcuts.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        win_shortcuts.set_scope(gtk4::ShortcutScope::Global);
         if let Some(search_trigger) = gtk4::ShortcutTrigger::parse_string("<Control>f") {
             let search_action = gtk4::CallbackAction::new(clone!(
                 #[weak(rename_to = window)]
@@ -365,6 +369,13 @@ impl RnAppWindow {
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |_, key, _, modifiers| {
+                if modifiers.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+                    && !modifiers.intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK)
+                    && matches!(key, gdk::Key::i | gdk::Key::I)
+                {
+                    dialogs::import::trigger_import(&window);
+                    return glib::Propagation::Stop;
+                }
                 if key == gdk::Key::Escape && window.overlays().colorpicker().eyedropper_active() {
                     window.overlays().colorpicker().set_eyedropper_active(false);
                     return glib::Propagation::Stop;
@@ -605,6 +616,15 @@ impl RnAppWindow {
             self.add_initial_tab();
         }
 
+        // Always show the notebooks workspace sidebar on startup.
+        self.sidebar()
+            .sidebar_stack()
+            .set_visible_child_name("workspacebrowser_page");
+        self.split_view().set_show_sidebar(true);
+        if let Some(canvas) = self.active_tab_canvas() {
+            canvas.grab_focus();
+        }
+
         // Anything that needs to be done right before showing the appwindow
 
         self.refresh_ui();
@@ -666,7 +686,11 @@ impl RnAppWindow {
         if widget_flags.view_modified {
             canvas.queue_allocate();
         }
-        if widget_flags.view_modified || widget_flags.resize || widget_flags.zoomed {
+        if widget_flags.view_modified
+            || widget_flags.resize
+            || widget_flags.zoomed
+            || widget_flags.zoomed_temporarily
+        {
             self.refresh_page_indicators(canvas);
         }
         if widget_flags.zoomed_temporarily {
@@ -675,7 +699,6 @@ impl RnAppWindow {
             self.main_header()
                 .canvasmenu()
                 .refresh_zoom_reset_label(total_zoom);
-            self.refresh_page_indicators(&canvas);
             canvas.queue_resize();
         }
         if widget_flags.zoomed {
@@ -686,7 +709,6 @@ impl RnAppWindow {
             self.main_header()
                 .canvasmenu()
                 .refresh_zoom_reset_label(total_zoom);
-            self.refresh_page_indicators(&canvas);
             canvas.queue_resize();
         }
         if widget_flags.deselect_color_setters {
@@ -809,8 +831,25 @@ impl RnAppWindow {
             clone!(
                 #[weak(rename_to = window)]
                 self,
-                move |_| {
-                    window.run_text_search();
+                move |entry| {
+                    if let Some(id) = window.imp().search_debounce_source.borrow_mut().take() {
+                        id.remove();
+                    }
+                    if entry.text().is_empty() {
+                        window.run_text_search();
+                    } else {
+                        let win_weak = window.downgrade();
+                        let id = glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(180),
+                            move || {
+                                if let Some(w) = win_weak.upgrade() {
+                                    w.imp().search_debounce_source.borrow_mut().take();
+                                    w.run_text_search();
+                                }
+                            },
+                        );
+                        *window.imp().search_debounce_source.borrow_mut() = Some(id);
+                    }
                 }
             ),
         );
@@ -818,6 +857,9 @@ impl RnAppWindow {
             #[weak(rename_to = window)]
             self,
             move |entry| {
+                if let Some(id) = window.imp().search_debounce_source.borrow_mut().take() {
+                    id.remove();
+                }
                 let current_query = entry.text().to_string();
                 let needs_refresh = window.imp().last_search_query.borrow().as_str()
                     != current_query.as_str()
@@ -958,6 +1000,9 @@ impl RnAppWindow {
 
     pub(crate) fn close_search(&self) {
         let imp = self.imp();
+        if let Some(id) = imp.search_debounce_source.borrow_mut().take() {
+            id.remove();
+        }
         imp.search_revealer.set_reveal_child(false);
         self.clear_all_tabs_search_highlights();
         if let Some(canvas) = self.active_tab_canvas() {
@@ -989,14 +1034,15 @@ impl RnAppWindow {
             return;
         }
 
-        let (api_key, model) = self.ai_chat_panel().current_api_config();
+        let (provider, api_key, model, token_saver) = self.ai_chat_panel().current_api_config();
         if api_key.trim().is_empty() {
             self.main_header()
                 .ai_chat_reveal_toggle()
                 .set_active(true);
-            self.overlays().dispatch_toast_error(
-                "Bitte zuerst einen OpenRouter API-Key im KI-Assistent eintragen.",
-            );
+            self.overlays().dispatch_toast_error(&format!(
+                "Bitte zuerst einen {}-API-Key im KI-Assistent eintragen.",
+                provider.display_name()
+            ));
             return;
         }
         if !crate::aichat::is_vision_model(&model) {
@@ -1059,8 +1105,9 @@ impl RnAppWindow {
                 let Some(canvas) = canvas_weak.upgrade() else {
                     break;
                 };
+                let page_scale = if token_saver { 0.9 } else { 1.25 };
                 let rx = match canvas.try_engine_ref() {
-                    Ok(engine) => engine.export_doc_page_png(render_idx, 1.25),
+                    Ok(engine) => engine.export_doc_page_png(render_idx, page_scale),
                     Err(_) => {
                         last_err = Some("Dokument war während des Exports beschäftigt.".to_string());
                         continue;
@@ -1079,7 +1126,12 @@ impl RnAppWindow {
                 let cancel_c = cancel_flag.clone();
                 let res = blocking::unblock(move || {
                     crate::aichat::index_page_with_vision_http(
-                        &api_key_c, &model_c, png_bytes, &cancel_c,
+                        provider,
+                        &api_key_c,
+                        &model_c,
+                        png_bytes,
+                        token_saver,
+                        &cancel_c,
                     )
                 })
                 .await;
@@ -1146,6 +1198,9 @@ impl RnAppWindow {
 
     fn run_text_search(&self) {
         let imp = self.imp();
+        if let Some(id) = imp.search_debounce_source.borrow_mut().take() {
+            id.remove();
+        }
         let query = imp.search_entry.text().to_string();
         *imp.last_search_query.borrow_mut() = query.clone();
         let Some(canvas) = self.active_tab_canvas() else {
@@ -1169,7 +1224,7 @@ impl RnAppWindow {
                 imp.search_count_label.set_tooltip_text(None);
             } else {
                 let needs_index = canvas.engine_ref().has_unindexed_image_pages()
-                    || !canvas.engine_ref().unindexed_vision_pages().is_empty();
+                    || canvas.engine_ref().has_unindexed_vision_pages();
                 if needs_index {
                     imp.search_count_label
                         .set_text("0 Treffer — klicke „KI-Index“ für PDFs & Handschrift");

@@ -324,19 +324,24 @@ impl Engine {
     ) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
         let (oneshot_sender, oneshot_receiver) = oneshot::channel::<anyhow::Result<Vec<u8>>>();
         let engine_snapshot = self.take_snapshot();
-        rayon::spawn(move || {
-            let result = || -> anyhow::Result<Vec<u8>> {
-                let rnote_file = RnoteFile {
-                    engine_snapshot: ijson::to_value(&engine_snapshot)?,
+        if let Err(e) = std::thread::Builder::new()
+            .name("rnote-save".into())
+            .spawn(move || {
+                let result = || -> anyhow::Result<Vec<u8>> {
+                    let rnote_file = RnoteFile {
+                        engine_snapshot: ijson::to_value(&engine_snapshot)?,
+                    };
+                    rnote_file.save_as_bytes(&file_name)
                 };
-                rnote_file.save_as_bytes(&file_name)
-            };
-            if oneshot_sender.send(result()).is_err() {
-                error!(
-                    "Sending result to receiver failed while saving document as rnote bytes. Receiver already dropped."
-                );
-            }
-        });
+                if oneshot_sender.send(result()).is_err() {
+                    error!(
+                        "Sending result to receiver failed while saving document as rnote bytes. Receiver already dropped."
+                    );
+                }
+            })
+        {
+            error!("Spawning save thread failed: {e:?}");
+        }
         oneshot_receiver
     }
 
@@ -464,72 +469,78 @@ impl Engine {
         let format_size = self.document.config.format.size();
         let format_dpi = self.document.config.format.dpi();
 
-        rayon::spawn(move || {
-            let result = || -> anyhow::Result<Vec<u8>> {
-                let target_surface = cairo::PdfSurface::for_stream(
-                    format_size[0] * (PT_IN_INCH / format_dpi),
-                    format_size[1] * (PT_IN_INCH / format_dpi),
-                    Vec::<u8>::new(),
-                )
-                .context("Creating Pdf target surface failed.")?;
-
-                target_surface
-                    .set_metadata(cairo::PdfMetadata::Title, title.as_str())
-                    .context("Set pdf surface title metadata failed.")?;
-                target_surface
-                    .set_metadata(
-                        cairo::PdfMetadata::CreateDate,
-                        crate::utils::now_formatted_string().as_str(),
+        if let Err(e) = std::thread::Builder::new()
+            .name("rnote-pdf-export".into())
+            .spawn(move || {
+                let result = || -> anyhow::Result<Vec<u8>> {
+                    let target_surface = cairo::PdfSurface::for_stream(
+                        format_size[0] * (PT_IN_INCH / format_dpi),
+                        format_size[1] * (PT_IN_INCH / format_dpi),
+                        Vec::<u8>::new(),
                     )
-                    .context("Set pdf surface date metadata failed.")?;
+                    .context("Creating Pdf target surface failed.")?;
 
-                // New scope to avoid errors when flushing
-                {
-                    let cairo_cx = cairo::Context::new(&target_surface)
-                        .context("Creating new cairo context for pdf target surface failed.")?;
-                    let mut scale_matrix = cairo::Matrix::identity();
-                    scale_matrix.scale(PT_IN_INCH / format_dpi, PT_IN_INCH / format_dpi);
-                    cairo_cx.transform(scale_matrix);
+                    target_surface
+                        .set_metadata(cairo::PdfMetadata::Title, title.as_str())
+                        .context("Set pdf surface title metadata failed.")?;
+                    target_surface
+                        .set_metadata(
+                            cairo::PdfMetadata::CreateDate,
+                            crate::utils::now_formatted_string().as_str(),
+                        )
+                        .context("Set pdf surface date metadata failed.")?;
 
-                    for (i, page_content) in pages_content.into_iter().enumerate() {
-                        let Some(page_bounds) = page_content.bounds() else {
-                            continue;
-                        };
-                        cairo_cx.save()?;
-                        cairo_cx.translate(-page_bounds.mins[0], -page_bounds.mins[1]);
-                        page_content.draw_to_cairo(
-                            &cairo_cx,
-                            doc_export_prefs.with_background,
-                            doc_export_prefs.with_pattern,
-                            doc_export_prefs.optimize_printing,
-                            DocExportPrefs::MARGIN,
-                            Engine::STROKE_EXPORT_IMAGE_SCALE,
+                    // New scope to avoid errors when flushing
+                    {
+                        let cairo_cx = cairo::Context::new(&target_surface).context(
+                            "Creating new cairo context for pdf target surface failed.",
                         )?;
-                        cairo_cx.show_page().map_err(|e| {
-                            anyhow::anyhow!(
-                                "Showing page failed while exporting page {i} as pdf, Err: {e:?}"
-                            )
-                        })?;
-                        cairo_cx.restore()?;
+                        let mut scale_matrix = cairo::Matrix::identity();
+                        scale_matrix.scale(PT_IN_INCH / format_dpi, PT_IN_INCH / format_dpi);
+                        cairo_cx.transform(scale_matrix);
+
+                        for (i, page_content) in pages_content.into_iter().enumerate() {
+                            let Some(page_bounds) = page_content.bounds() else {
+                                continue;
+                            };
+                            cairo_cx.save()?;
+                            cairo_cx.translate(-page_bounds.mins[0], -page_bounds.mins[1]);
+                            page_content.draw_to_cairo(
+                                &cairo_cx,
+                                doc_export_prefs.with_background,
+                                doc_export_prefs.with_pattern,
+                                doc_export_prefs.optimize_printing,
+                                DocExportPrefs::MARGIN,
+                                Engine::STROKE_EXPORT_IMAGE_SCALE,
+                            )?;
+                            cairo_cx.show_page().map_err(|e| {
+                                anyhow::anyhow!(
+                                    "Showing page failed while exporting page {i} as pdf, Err: {e:?}"
+                                )
+                            })?;
+                            cairo_cx.restore()?;
+                        }
                     }
+                    let data = *target_surface
+                        .finish_output_stream()
+                        .map_err(|e| anyhow::anyhow!("Finishing outputstream failed, Err: {e:?}"))?
+                        .downcast::<Vec<u8>>()
+                        .map_err(|e| {
+                            anyhow::anyhow!("Downcasting finished output stream failed, Err: {e:?}")
+                        })?;
+
+                    Ok(data)
+                };
+
+                if oneshot_sender.send(result()).is_err() {
+                    error!(
+                        "Sending result to receiver failed while exporting document as Pdf bytes. Receiver already dropped."
+                    );
                 }
-                let data = *target_surface
-                    .finish_output_stream()
-                    .map_err(|e| anyhow::anyhow!("Finishing outputstream failed, Err: {e:?}"))?
-                    .downcast::<Vec<u8>>()
-                    .map_err(|e| {
-                        anyhow::anyhow!("Downcasting finished output stream failed, Err: {e:?}")
-                    })?;
-
-                Ok(data)
-            };
-
-            if oneshot_sender.send(result()).is_err() {
-                error!(
-                    "Sending result to receiver failed while exporting document as Pdf bytes. Receiver already dropped."
-                );
-            }
-        });
+            })
+        {
+            error!("Spawning PDF export thread failed: {e:?}");
+        }
 
         oneshot_receiver
     }

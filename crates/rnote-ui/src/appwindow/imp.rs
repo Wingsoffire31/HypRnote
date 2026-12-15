@@ -44,6 +44,7 @@ pub(crate) struct RnAppWindow {
     pub(crate) search_matches: RefCell<Vec<rnote_engine::engine::TextSearchMatch>>,
     pub(crate) search_match_idx: Cell<usize>,
     pub(crate) last_search_query: RefCell<String>,
+    pub(crate) search_debounce_source: RefCell<Option<glib::SourceId>>,
     pub(crate) vision_index_cancel: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
     pub(crate) vision_index_running: Cell<bool>,
 
@@ -109,6 +110,7 @@ impl Default for RnAppWindow {
             search_matches: RefCell::new(Vec::new()),
             search_match_idx: Cell::new(0),
             last_search_query: RefCell::new(String::new()),
+            search_debounce_source: RefCell::new(None),
             vision_index_cancel: RefCell::new(None),
             vision_index_running: Cell::new(false),
 
@@ -186,6 +188,9 @@ impl ObjectImpl for RnAppWindow {
     }
 
     fn dispose(&self) {
+        if let Some(id) = self.search_debounce_source.borrow_mut().take() {
+            id.remove();
+        }
         self.dispose_template();
         while let Some(child) = self.obj().first_child() {
             child.unparent();

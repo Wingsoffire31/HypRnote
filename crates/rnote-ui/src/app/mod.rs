@@ -194,6 +194,9 @@ mod imp {
                     if let Some(input_file) = input_file {
                         appwindow.open_file_w_dialogs(input_file, None, false).await;
                     }
+                    if let Some(canvas) = appwindow.active_tab_canvas() {
+                        canvas.grab_focus();
+                    }
                     // Recover drafts, excluding drafts owned by currently open tabs.
                     let open_drafts: std::collections::HashSet<String> = appwindow
                         .application()

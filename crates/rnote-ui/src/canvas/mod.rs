@@ -101,6 +101,7 @@ mod imp {
         pub(crate) pdf_sync_in_progress: Cell<bool>,
         /// A save arrived while a PDF export was running.
         pub(crate) pdf_sync_pending: Cell<bool>,
+        pub(crate) pdf_sync_debounce_source: RefCell<Option<glib::SourceId>>,
         pub(crate) unsaved_changes: Cell<bool>,
         pub(crate) empty: Cell<bool>,
         pub(crate) touch_drawing: Cell<bool>,
@@ -219,6 +220,7 @@ mod imp {
                 save_in_progress: Cell::new(false),
                 pdf_sync_in_progress: Cell::new(false),
                 pdf_sync_pending: Cell::new(false),
+                pdf_sync_debounce_source: RefCell::new(None),
                 unsaved_changes: Cell::new(false),
                 empty: Cell::new(true),
                 touch_drawing: Cell::new(false),
@@ -286,8 +288,25 @@ mod imp {
                     let Some(canvas) = obj_weak.upgrade() else {
                         break;
                     };
-                    let (widget_flags, quit) = canvas.engine_mut().handle_engine_task(task);
-                    canvas.emit_handle_widget_flags(widget_flags);
+                    let (combined_flags, quit) = {
+                        let mut engine = canvas.engine_mut();
+                        let (mut flags, mut quit) = engine.handle_engine_task(task);
+                        if !quit {
+                            for _ in 0..15 {
+                                let Some(next_task) = task_rx.try_recv() else {
+                                    break;
+                                };
+                                let (wf, q) = engine.handle_engine_task(next_task);
+                                flags |= wf;
+                                if q {
+                                    quit = true;
+                                    break;
+                                }
+                            }
+                        }
+                        (flags, quit)
+                    };
+                    canvas.emit_handle_widget_flags(combined_flags);
 
                     if quit {
                         break;
@@ -305,6 +324,9 @@ mod imp {
                 id.remove();
             }
             if let Some(id) = self.animation_stroke_timer_id.borrow_mut().take() {
+                id.remove();
+            }
+            if let Some(id) = self.pdf_sync_debounce_source.borrow_mut().take() {
                 id.remove();
             }
             self.obj().disconnect_connections();

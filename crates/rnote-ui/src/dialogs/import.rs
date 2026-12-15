@@ -74,11 +74,23 @@ fn initial_import_folder(appwindow: &RnAppWindow) -> Option<gio::File> {
 
 thread_local! {
     static LAST_IMPORT_TRIGGER: Cell<Option<Instant>> = const { Cell::new(None) };
+    static IMPORT_DIALOG_OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ImportDialogGuard;
+
+impl Drop for ImportDialogGuard {
+    fn drop(&mut self) {
+        IMPORT_DIALOG_OPEN.with(|open| open.set(false));
+    }
 }
 
 /// Opens the import dialog once, even if both an accelerator and a shortcut
 /// controller fire for the same key press.
 pub(crate) fn trigger_import(appwindow: &RnAppWindow) {
+    if IMPORT_DIALOG_OPEN.with(|open| open.get()) {
+        return;
+    }
     let now = Instant::now();
     let duplicate = LAST_IMPORT_TRIGGER.with(|last| {
         if last
@@ -95,8 +107,14 @@ pub(crate) fn trigger_import(appwindow: &RnAppWindow) {
         return;
     }
 
+    appwindow.main_header().appmenu().popovermenu().popdown();
+    appwindow.main_header().canvasmenu().popovermenu().popdown();
+    appwindow.sidebar().appmenu().popovermenu().popdown();
+
+    IMPORT_DIALOG_OPEN.with(|open| open.set(true));
     let appwindow = appwindow.clone();
     glib::spawn_future_local(async move {
+        let _guard = ImportDialogGuard;
         filedialog_import_file(&appwindow).await;
     });
 }

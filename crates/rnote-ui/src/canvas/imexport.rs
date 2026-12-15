@@ -502,12 +502,20 @@ impl RnCanvas {
         };
 
         if let Some(pdf_dir) = self.last_export_pdf_dir() {
+            if let Some(prev) = self.imp().pdf_sync_debounce_source.borrow_mut().take() {
+                prev.remove();
+            }
             let canvas_weak = self.downgrade();
-            glib::spawn_future_local(async move {
-                if let Some(canvas) = canvas_weak.upgrade() {
+            let id = glib::timeout_add_local_once(std::time::Duration::from_secs(3), move || {
+                let Some(canvas) = canvas_weak.upgrade() else {
+                    return;
+                };
+                canvas.imp().pdf_sync_debounce_source.borrow_mut().take();
+                glib::spawn_future_local(async move {
                     canvas.sync_assigned_pdf(&pdf_dir).await;
-                }
+                });
             });
+            *self.imp().pdf_sync_debounce_source.borrow_mut() = Some(id);
         }
 
         Ok(true)

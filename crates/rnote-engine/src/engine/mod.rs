@@ -185,6 +185,10 @@ impl EngineTaskReceiver {
     pub fn recv(&mut self) -> futures::stream::Next<'_, UnboundedReceiver<EngineTask>> {
         self.0.next()
     }
+
+    pub fn try_recv(&mut self) -> Option<EngineTask> {
+        self.0.try_recv().ok()
+    }
 }
 
 /// The engine.
@@ -893,22 +897,27 @@ impl Engine {
         store: &StrokeStore,
         split_order: SplitOrder,
     ) -> Vec<Aabb> {
-        let doc_bounds = document.bounds();
-        let keys = store.stroke_keys_as_rendered();
+        use rnote_compose::shapes::Shapeable;
 
-        let strokes_bounds = store.strokes_bounds(&keys);
+        let doc_bounds = document.bounds();
 
         let pages_bounds = doc_bounds
             .split_extended_origin_aligned(document.config.format.size(), split_order)
             .into_iter()
             .filter(|page_bounds| {
-                // Filter the pages out that don't intersect with any stroke
-                strokes_bounds.iter().any(|stroke_bounds| {
-                    stroke_bounds.intersects_w_tolerance(
-                        page_bounds,
-                        Self::STROKE_BOUNDS_INTERSECTION_TOLERANCE,
-                    )
-                })
+                // Use the spatial R*-tree index to check only strokes near this page
+                store
+                    .keys_unordered_intersecting_bounds(*page_bounds)
+                    .into_iter()
+                    .any(|key| {
+                        !store.trashed(key).unwrap_or(false)
+                            && store.get_stroke_ref(key).is_some_and(|stroke| {
+                                stroke.bounds().intersects_w_tolerance(
+                                    page_bounds,
+                                    Self::STROKE_BOUNDS_INTERSECTION_TOLERANCE,
+                                )
+                            })
+                    })
             })
             .collect::<Vec<Aabb>>();
 
@@ -955,7 +964,7 @@ impl Engine {
             return None;
         }
         let format_h = document.config.format.height().max(1.0);
-        let keys = store.stroke_keys_as_rendered();
+        let keys = store.stroke_keys_unordered();
         let (min_doc_y, max_doc_y) = if let Some(bounds) = store.bounds_for_strokes(&keys) {
             let min_doc_y = ((bounds.mins[1] / format_h).floor() * format_h).max(0.0);
             let max_doc_y = ((bounds.maxs[1] / format_h).ceil() * format_h).max(min_doc_y + format_h);
@@ -1676,6 +1685,43 @@ impl Engine {
             out.push((page_num, render_idx, fp));
         }
         out
+    }
+
+    /// Fast early-exit check whether at least one page has visual content missing from `vision_search_index`.
+    pub fn has_unindexed_vision_pages(&self) -> bool {
+        let nav_pages = self.navigation_pages_bounds();
+        for (idx, &page_bounds) in nav_pages.iter().enumerate() {
+            let page_num = idx + 1;
+            let has_visual = self
+                .store
+                .keys_unordered_intersecting_bounds(page_bounds)
+                .into_iter()
+                .any(|k| {
+                    !self.store.trashed(k).unwrap_or(false)
+                        && matches!(
+                            self.store.get_stroke_ref(k),
+                            Some(
+                                Stroke::BrushStroke(_)
+                                    | Stroke::ShapeStroke(_)
+                                    | Stroke::VectorImage(_)
+                                    | Stroke::BitmapImage(_)
+                            )
+                        )
+                });
+            if !has_visual {
+                continue;
+            }
+            let fp = self.page_content_fingerprint(page_bounds);
+            if !self
+                .document
+                .vision_search_index
+                .iter()
+                .any(|entry| entry.page == page_num && entry.content_hash == fp)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Inserts or updates a Vision search index entry for `entry.page` (1-based).
