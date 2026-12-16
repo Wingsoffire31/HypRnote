@@ -17,6 +17,7 @@ pub mod drawable;
 pub mod engine;
 pub mod ext;
 pub mod fileformats;
+pub mod handwriting;
 pub mod html_render;
 pub mod image;
 pub mod mcp;

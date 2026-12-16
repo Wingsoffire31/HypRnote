@@ -734,6 +734,39 @@ fn trim_history_for_payload_limit(history: &mut [serde_json::Value]) -> bool {
     changed
 }
 
+fn extract_api_error_message(body: &str) -> Option<String> {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(msg) = val
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+        {
+            return Some(msg.to_string());
+        }
+        if let Some(msg) = val
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("error"))
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+        {
+            return Some(msg.to_string());
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(240).collect())
+    }
+}
+
+fn is_reasoning_effort_unsupported_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    (lower.contains("400") || lower.contains("invalid") || lower.contains("unknown"))
+        && (lower.contains("reasoning") || lower.contains("thinking"))
+}
+
 fn post_chat_http(
     provider: AiProvider,
     api_key: &str,
@@ -847,25 +880,52 @@ fn post_chat_http(
     if let Some(code) = http_status
         && code >= 400
     {
-        let msg = serde_json::from_str::<serde_json::Value>(body)
-            .ok()
-            .and_then(|val| {
-                val.get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(|m| m.as_str())
-                    .map(|s| s.to_string())
-            });
+        let msg = extract_api_error_message(body);
         let full_msg = match msg {
             Some(m) => format!("{} HTTP {code}: {m}", provider.display_name()),
             None => format!("{} HTTP {code}", provider.display_name()),
         };
-        if matches!(code, 401 | 403) {
+        if matches!(code, 400 | 401 | 403 | 404) {
             return Err(ChatRequestError::NonRetryable(full_msg));
         }
         return Err(ChatRequestError::Retryable(full_msg));
     }
     parse_chat_completion_response(body)
         .map_err(|e| ChatRequestError::Retryable(e.to_string()))
+}
+
+fn post_chat_payload_with_gemini_fallback(
+    provider: AiProvider,
+    api_key: &str,
+    payload: &mut serde_json::Value,
+    add_reasoning_effort: bool,
+    timeout_secs: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<ChatCompletionResponse, ChatRequestError> {
+    if add_reasoning_effort && let Some(map) = payload.as_object_mut() {
+        map.insert("reasoning_effort".to_string(), serde_json::json!("low"));
+    }
+    let payload_bytes = serde_json::to_vec(payload)
+        .map_err(|e| ChatRequestError::NonRetryable(e.to_string()))?;
+    if payload_bytes.len() > MAX_OPENROUTER_PAYLOAD_BYTES {
+        return Err(ChatRequestError::PayloadTooLarge {
+            bytes: payload_bytes.len(),
+        });
+    }
+
+    match post_chat_http(provider, api_key, &payload_bytes, timeout_secs, cancel_flag) {
+        Err(err)
+            if add_reasoning_effort && is_reasoning_effort_unsupported_error(&err.to_string()) =>
+        {
+            if let Some(map) = payload.as_object_mut() {
+                map.remove("reasoning_effort");
+            }
+            let retry_bytes = serde_json::to_vec(payload)
+                .map_err(|e| ChatRequestError::NonRetryable(e.to_string()))?;
+            post_chat_http(provider, api_key, &retry_bytes, timeout_secs, cancel_flag)
+        }
+        other => other,
+    }
 }
 
 fn send_chat_completion_http(
@@ -885,25 +945,21 @@ fn send_chat_completion_http(
         "model": model,
         "messages": messages,
     });
-    if let Some(map) = payload.as_object_mut() {
-        if let Some(tools) = tools {
-            map.insert("tools".to_string(), tools.clone());
-            map.insert("tool_choice".to_string(), serde_json::json!("auto"));
-        }
-        if provider == AiProvider::Gemini && token_saver {
-            map.insert("reasoning_effort".to_string(), serde_json::json!("low"));
-        }
-    }
-    let payload_bytes = serde_json::to_vec(&payload)
-        .map_err(|e| ChatRequestError::NonRetryable(e.to_string()))?;
-
-    if payload_bytes.len() > MAX_OPENROUTER_PAYLOAD_BYTES {
-        return Err(ChatRequestError::PayloadTooLarge {
-            bytes: payload_bytes.len(),
-        });
+    if let Some(map) = payload.as_object_mut()
+        && let Some(tools) = tools
+    {
+        map.insert("tools".to_string(), tools.clone());
+        map.insert("tool_choice".to_string(), serde_json::json!("auto"));
     }
 
-    post_chat_http(provider, api_key, &payload_bytes, "180", cancel_flag)
+    post_chat_payload_with_gemini_fallback(
+        provider,
+        api_key,
+        &mut payload,
+        provider == AiProvider::Gemini && token_saver,
+        "180",
+        cancel_flag,
+    )
 }
 
 /// Compresses and base64-encodes a selection PNG crop off the main thread.
@@ -923,10 +979,21 @@ pub(crate) fn is_vision_model(model: &str) -> bool {
         "gemini",
         "gemma-3",
         "gpt-4o",
+        "gpt-4.1",
+        "gpt-5",
+        "o3",
+        "o4",
         "claude",
         "pixtral",
         "llava",
         "omni",
+        "grok-4",
+        "grok-2-vision",
+        "llama-4",
+        "mistral-small-3.1",
+        "qwen2.5-vl",
+        "qwen3-vl",
+        "kimi-vl",
     ]
     .iter()
     .any(|marker| model.contains(marker))
@@ -1094,17 +1161,78 @@ pub(crate) fn index_page_with_vision_http(
         "model": model,
         "messages": msgs,
     });
-    if provider == AiProvider::Gemini
-        && token_saver
-        && let Some(map) = payload.as_object_mut()
-    {
-        map.insert("reasoning_effort".to_string(), serde_json::json!("low"));
-    }
-    let payload_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-    let resp = post_chat_http(provider, api_key, &payload_bytes, "90", cancel_flag)
-        .map_err(|e| e.to_string())?;
+    let resp = post_chat_payload_with_gemini_fallback(
+        provider,
+        api_key,
+        &mut payload,
+        provider == AiProvider::Gemini && token_saver,
+        "90",
+        cancel_flag,
+    )
+    .map_err(|e| e.to_string())?;
     let content = resp.content.unwrap_or_default();
     Ok(parse_vision_index_response(&content))
+}
+
+/// Checks if an API error looks like an unknown / deprecated / 404 model ID.
+pub(crate) fn is_model_not_found_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("404")
+        || lower.contains("not found")
+        || lower.contains("no endpoints found")
+        || lower.contains("does not exist")
+}
+
+/// Transcribes handwritten notes/math in a cropped PNG (`image_b64`) into Markdown + LaTeX.
+pub(crate) fn transcribe_selection_to_latex_http(
+    provider: AiProvider,
+    api_key: &str,
+    model: &str,
+    image_b64: &str,
+    token_saver: bool,
+    cancel_flag: &AtomicBool,
+) -> Result<String, String> {
+    let sys = "You are a precise math and handwriting transcription assistant. Transcribe handwritten formulas, equations, and notes from the image into clean Markdown with LaTeX: use $...$ for inline math, $$...$$ for standalone equations/blocks, and plain text for regular words. Output ONLY the Markdown/LaTeX result with NO code fences, NO preamble, and NO commentary.";
+    let msgs = vec![
+        serde_json::json!({ "role": "system", "content": sys }),
+        serde_json::json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "Transcribe this handwritten selection into clean Markdown + LaTeX." },
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{image_b64}") } }
+            ]
+        }),
+    ];
+    let mut payload = serde_json::json!({
+        "model": model,
+        "messages": msgs,
+    });
+    let resp = post_chat_payload_with_gemini_fallback(
+        provider,
+        api_key,
+        &mut payload,
+        provider == AiProvider::Gemini && token_saver,
+        "90",
+        cancel_flag,
+    )
+    .map_err(|e| e.to_string())?;
+    let raw = resp.content.unwrap_or_default();
+    let trimmed = raw.trim();
+    let cleaned = if let Some(fence_start) = trimmed.find("```") {
+        let after_fence = &trimmed[fence_start + 3..];
+        let body_start = after_fence.find('\n').map(|i| i + 1).unwrap_or(0);
+        let body = &after_fence[body_start..];
+        body.rfind("```")
+            .map(|end| body[..end].trim())
+            .unwrap_or_else(|| body.trim())
+    } else {
+        trimmed
+    };
+    if cleaned.is_empty() {
+        Err("Die KI hat keinen transkribierten Text zurückgegeben.".to_string())
+    } else {
+        Ok(cleaned.to_string())
+    }
 }
 
 mod imp {
@@ -1841,6 +1969,11 @@ impl RnAiChatPanel {
             cfg.active_model().to_string(),
             cfg.token_saver,
         )
+    }
+
+    pub(crate) fn open_settings_and_refresh_models(&self) {
+        self.imp().settings_revealer.set_reveal_child(true);
+        self.refresh_models();
     }
 
     pub(crate) fn init(&self, appwindow: &RnAppWindow) {
@@ -3090,7 +3223,19 @@ impl RnAiChatPanel {
                         if round == 0 && let Some((b64, compacted)) = restore_selection {
                             panel.attach_prepared_selection_image(b64, compacted);
                         }
-                        panel.append_bubble(&gettext("Error"), &e.to_string(), false);
+                        let err_str = e.to_string();
+                        if is_model_not_found_error(&err_str) {
+                            panel.append_bubble(
+                                &gettext("Error"),
+                                &format!(
+                                    "Das gewählte Modell wurde nicht gefunden ({err_str}). Die Modellliste wird jetzt automatisch aktualisiert — bitte wähle in den Einstellungen ein verfügbares Modell."
+                                ),
+                                false,
+                            );
+                            panel.open_settings_and_refresh_models();
+                        } else {
+                            panel.append_bubble(&gettext("Error"), &err_str, false);
+                        }
                         panel.set_status(&gettext("Request failed."));
                         panel.set_busy_ui(false);
                         return;
@@ -3384,6 +3529,24 @@ mod tests {
         assert!(prompt_needs_note_tools(
             "Fasse Seite 3 zusammen.",
             false
+        ));
+        assert!(is_model_not_found_error("HTTP 404: models/gemini-x is not found"));
+        assert!(is_model_not_found_error("No endpoints found for foo/bar"));
+        assert!(!is_model_not_found_error("Rate limit exceeded (429)"));
+
+        // Error extraction handles both object and array Gemini payloads.
+        assert_eq!(
+            extract_api_error_message(r#"{"error":{"message":"Bad field reasoning_effort"}}"#)
+                .as_deref(),
+            Some("Bad field reasoning_effort")
+        );
+        assert_eq!(
+            extract_api_error_message(r#"[{"error":{"code":400,"message":"Unknown name reasoning_effort"}}]"#)
+                .as_deref(),
+            Some("Unknown name reasoning_effort")
+        );
+        assert!(is_reasoning_effort_unsupported_error(
+            "Google Gemini HTTP 400: Unknown name reasoning_effort"
         ));
     }
 }

@@ -18,15 +18,34 @@ const BOOKMARK_COLORS: &[(&str, Option<&str>)] = &[
     ("Lila", Some("#9141ac")),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThumbState {
+    Pending,
+    Loading,
+    Loaded,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PageThumbJob {
+    pub(crate) page_idx: usize,
+    pub(crate) card: GtkBox,
+    pub(crate) picture: Picture,
+    pub(crate) state: ThumbState,
+}
+
 mod imp {
     use super::*;
 
     #[derive(Debug)]
     pub(crate) struct RnPagesPanel {
         pub(crate) appwindow: glib::WeakRef<RnAppWindow>,
+        pub(crate) active_canvas: glib::WeakRef<crate::RnCanvas>,
         pub(crate) generation: Cell<u64>,
         pub(crate) only_bookmarks: Cell<bool>,
         pub(crate) page_labels: RefCell<Vec<(usize, Label)>>,
+        pub(crate) thumb_jobs: RefCell<Vec<PageThumbJob>>,
+        pub(crate) refresh_debounce_source: RefCell<Option<glib::SourceId>>,
+        pub(crate) thumb_debounce_source: RefCell<Option<glib::SourceId>>,
 
         pub(crate) bookmark_revealer: Revealer,
         pub(crate) bookmark_title_entry: Entry,
@@ -35,6 +54,7 @@ mod imp {
         pub(crate) refresh_btn: Button,
         pub(crate) bookmarks_header: Label,
         pub(crate) bookmarks_box: GtkBox,
+        pub(crate) content_box: GtkBox,
         pub(crate) pages_box: GtkBox,
         pub(crate) pages_scroller: ScrolledWindow,
     }
@@ -43,9 +63,13 @@ mod imp {
         fn default() -> Self {
             Self {
                 appwindow: glib::WeakRef::new(),
+                active_canvas: glib::WeakRef::new(),
                 generation: Cell::new(0),
                 only_bookmarks: Cell::new(false),
                 page_labels: RefCell::new(Vec::new()),
+                thumb_jobs: RefCell::new(Vec::new()),
+                refresh_debounce_source: RefCell::new(None),
+                thumb_debounce_source: RefCell::new(None),
 
                 bookmark_revealer: Revealer::new(),
                 bookmark_title_entry: Entry::new(),
@@ -57,6 +81,7 @@ mod imp {
                 refresh_btn: Button::from_icon_name("view-refresh-symbolic"),
                 bookmarks_header: Label::new(Some(&gettext("Bookmarks"))),
                 bookmarks_box: GtkBox::new(Orientation::Vertical, 4),
+                content_box: GtkBox::new(Orientation::Vertical, 8),
                 pages_box: GtkBox::new(Orientation::Vertical, 10),
                 pages_scroller: ScrolledWindow::new(),
             }
@@ -79,6 +104,15 @@ mod imp {
             obj.set_vexpand(true);
             obj.add_css_class("background");
             obj.build_ui();
+        }
+
+        fn dispose(&self) {
+            if let Some(id) = self.refresh_debounce_source.borrow_mut().take() {
+                id.remove();
+            }
+            if let Some(id) = self.thumb_debounce_source.borrow_mut().take() {
+                id.remove();
+            }
         }
     }
 
@@ -178,11 +212,10 @@ impl RnPagesPanel {
         self.append(&Separator::new(Orientation::Horizontal));
 
         // Main scroller
-        let content = GtkBox::new(Orientation::Vertical, 8);
-        content.set_margin_top(8);
-        content.set_margin_bottom(12);
-        content.set_margin_start(10);
-        content.set_margin_end(10);
+        imp.content_box.set_margin_top(8);
+        imp.content_box.set_margin_bottom(12);
+        imp.content_box.set_margin_start(10);
+        imp.content_box.set_margin_end(10);
 
         imp.bookmarks_header.set_xalign(0.0);
         imp.bookmarks_header.add_css_class("heading");
@@ -193,15 +226,15 @@ impl RnPagesPanel {
         thumbs_header.set_xalign(0.0);
         thumbs_header.add_css_class("heading");
 
-        content.append(&imp.bookmarks_header);
-        content.append(&imp.bookmarks_box);
-        content.append(&thumbs_header);
-        content.append(&imp.pages_box);
+        imp.content_box.append(&imp.bookmarks_header);
+        imp.content_box.append(&imp.bookmarks_box);
+        imp.content_box.append(&thumbs_header);
+        imp.content_box.append(&imp.pages_box);
 
         imp.pages_scroller.set_vexpand(true);
         imp.pages_scroller
             .set_policy(PolicyType::Never, PolicyType::Automatic);
-        imp.pages_scroller.set_child(Some(&content));
+        imp.pages_scroller.set_child(Some(&imp.content_box));
         self.append(&imp.pages_scroller);
 
         // Signal wiring
@@ -238,6 +271,136 @@ impl RnPagesPanel {
             move |_| save_handler()
         });
         imp.bookmark_title_entry.connect_activate(move |_| save_handler());
+
+        let vadj = imp.pages_scroller.vadjustment();
+        vadj.connect_value_changed(clone!(
+            #[weak(rename_to = panel)]
+            self,
+            move |_| {
+                panel.schedule_visible_thumbnails();
+            }
+        ));
+        vadj.connect_page_size_notify(clone!(
+            #[weak(rename_to = panel)]
+            self,
+            move |_| {
+                panel.schedule_visible_thumbnails();
+            }
+        ));
+    }
+
+    pub(crate) fn schedule_refresh(&self) {
+        if let Some(prev) = self.imp().refresh_debounce_source.borrow_mut().take() {
+            prev.remove();
+        }
+        let panel_weak = self.downgrade();
+        let id = glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
+            let Some(panel) = panel_weak.upgrade() else {
+                return;
+            };
+            panel.imp().refresh_debounce_source.borrow_mut().take();
+            panel.refresh();
+        });
+        *self.imp().refresh_debounce_source.borrow_mut() = Some(id);
+    }
+
+    fn schedule_visible_thumbnails(&self) {
+        if let Some(prev) = self.imp().thumb_debounce_source.borrow_mut().take() {
+            prev.remove();
+        }
+        let panel_weak = self.downgrade();
+        let id = glib::timeout_add_local_once(std::time::Duration::from_millis(90), move || {
+            let Some(panel) = panel_weak.upgrade() else {
+                return;
+            };
+            panel.imp().thumb_debounce_source.borrow_mut().take();
+            panel.load_visible_thumbnails();
+        });
+        *self.imp().thumb_debounce_source.borrow_mut() = Some(id);
+    }
+
+    fn load_visible_thumbnails(&self) {
+        let imp = self.imp();
+        let Some(canvas) = imp.active_canvas.upgrade() else {
+            return;
+        };
+        let generation = imp.generation.get();
+        let vadj = imp.pages_scroller.vadjustment();
+        let page_size = vadj.page_size();
+        let (view_top, view_bottom) = if page_size > 1.0 {
+            let v = vadj.value();
+            (v - 350.0, v + page_size + 350.0)
+        } else {
+            (-100.0, 800.0)
+        };
+
+        let mut to_load: Vec<(usize, usize, Picture)> = Vec::new();
+        {
+            let mut jobs = imp.thumb_jobs.borrow_mut();
+            for (job_idx, job) in jobs.iter_mut().enumerate() {
+                if job.state != ThumbState::Pending {
+                    continue;
+                }
+                let (y0, y1) = match job.card.compute_bounds(&imp.content_box) {
+                    Some(rect) if rect.height() > 1.0 => {
+                        let y = rect.y() as f64;
+                        (y, y + rect.height() as f64)
+                    }
+                    _ => {
+                        let bm_offset = f64::from(imp.bookmarks_box.height().max(0));
+                        let y = bm_offset + job_idx as f64 * 220.0;
+                        (y, y + 220.0)
+                    }
+                };
+                if y1 >= view_top && y0 <= view_bottom {
+                    job.state = ThumbState::Loading;
+                    to_load.push((job_idx, job.page_idx, job.picture.clone()));
+                }
+            }
+        }
+
+        if to_load.is_empty() {
+            return;
+        }
+
+        let panel_weak = self.downgrade();
+        let canvas_weak = canvas.downgrade();
+        glib::spawn_future_local(async move {
+            for (job_idx, page_idx, picture) in to_load {
+                let Some(panel) = panel_weak.upgrade() else {
+                    return;
+                };
+                if panel.imp().generation.get() != generation {
+                    return;
+                }
+                let Some(canvas) = canvas_weak.upgrade() else {
+                    return;
+                };
+                let rx = canvas
+                    .engine_ref()
+                    .export_doc_page_thumbnail_png(page_idx, 240.0);
+                if let Ok(Ok(bytes)) = rx.await {
+                    if panel.imp().generation.get() != generation {
+                        return;
+                    }
+                    if let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from(&bytes)) {
+                        picture.set_paintable(Some(&texture));
+                    }
+                    if let Some(job) = panel.imp().thumb_jobs.borrow_mut().get_mut(job_idx) {
+                        job.state = ThumbState::Loaded;
+                    }
+                } else {
+                    if panel.imp().generation.get() != generation {
+                        return;
+                    }
+                    if let Some(job) = panel.imp().thumb_jobs.borrow_mut().get_mut(job_idx)
+                        && job.state == ThumbState::Loading
+                    {
+                        job.state = ThumbState::Pending;
+                    }
+                }
+            }
+        });
     }
 
     pub(crate) fn init(&self, appwindow: &RnAppWindow) {
@@ -270,7 +433,7 @@ impl RnPagesPanel {
         self.refresh();
     }
 
-    fn update_active_page(&self, active_page: usize) {
+    pub(crate) fn update_active_page(&self, active_page: usize) {
         for (page_num, lbl) in self.imp().page_labels.borrow().iter() {
             if *page_num == active_page {
                 lbl.remove_css_class("caption");
@@ -286,9 +449,18 @@ impl RnPagesPanel {
 
     pub(crate) fn refresh(&self) {
         let imp = self.imp();
+        if let Some(id) = imp.refresh_debounce_source.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = imp.thumb_debounce_source.borrow_mut().take() {
+            id.remove();
+        }
+        let prev_scroll = imp.pages_scroller.vadjustment().value();
         let generation = imp.generation.get().wrapping_add(1);
         imp.generation.set(generation);
         imp.page_labels.borrow_mut().clear();
+        imp.thumb_jobs.borrow_mut().clear();
+        imp.active_canvas.set(None);
 
         while let Some(child) = imp.bookmarks_box.first_child() {
             imp.bookmarks_box.remove(&child);
@@ -305,11 +477,22 @@ impl RnPagesPanel {
             imp.bookmarks_box.set_visible(false);
             return;
         };
+        imp.active_canvas.set(Some(&canvas));
 
-        let (current_page, total_pages, bookmarks): (usize, usize, Vec<PageBookmark>) = {
+        let (current_page, total_pages, layout, bookmarks): (
+            usize,
+            usize,
+            rnote_engine::document::Layout,
+            Vec<PageBookmark>,
+        ) = {
             let engine = canvas.engine_ref();
             let (c, t) = engine.current_page_info();
-            (c, t, engine.bookmarks().to_vec())
+            (
+                c,
+                t,
+                engine.document.config.layout,
+                engine.bookmarks().to_vec(),
+            )
         };
 
         // Bookmarks list
@@ -378,7 +561,6 @@ impl RnPagesPanel {
 
         // Thumbnails
         let only_bm = imp.only_bookmarks.get();
-        let mut jobs: Vec<(usize, Picture)> = Vec::new();
         for page_idx in 0..total_pages {
             let page_num = page_idx + 1;
             let bm_opt = bookmarks.iter().find(|b| b.page == page_num);
@@ -471,17 +653,157 @@ impl RnPagesPanel {
                 }
             ));
 
+            let actions_row = GtkBox::new(Orientation::Horizontal, 2);
+            actions_row.set_margin_bottom(4);
+            actions_row.set_margin_start(6);
+            actions_row.set_margin_end(6);
+
+            let make_action_btn = |icon: &str, tooltip: &str, sensitive: bool| -> Button {
+                let btn = Button::from_icon_name(icon);
+                btn.set_tooltip_text(Some(tooltip));
+                btn.add_css_class("flat");
+                btn.set_hexpand(true);
+                btn.set_sensitive(sensitive);
+                btn
+            };
+
+            let up_btn = make_action_btn(
+                "go-up-symbolic",
+                "Seite nach oben verschieben",
+                page_num > 1,
+            );
+            up_btn.connect_clicked(clone!(
+                #[weak(rename_to = panel)]
+                self,
+                #[weak]
+                appwindow,
+                move |_| {
+                    if let Some(canvas) = appwindow.active_tab_canvas()
+                        && let Ok(mut engine) = canvas.try_engine_mut()
+                    {
+                        let wf = engine.move_page(page_num, -1);
+                        drop(engine);
+                        canvas.emit_handle_widget_flags(wf);
+                        panel.refresh();
+                    }
+                }
+            ));
+
+            let down_btn = make_action_btn(
+                "go-down-symbolic",
+                "Seite nach unten verschieben",
+                page_num < total_pages,
+            );
+            down_btn.connect_clicked(clone!(
+                #[weak(rename_to = panel)]
+                self,
+                #[weak]
+                appwindow,
+                move |_| {
+                    if let Some(canvas) = appwindow.active_tab_canvas()
+                        && let Ok(mut engine) = canvas.try_engine_mut()
+                    {
+                        let wf = engine.move_page(page_num, 1);
+                        drop(engine);
+                        canvas.emit_handle_widget_flags(wf);
+                        panel.refresh();
+                    }
+                }
+            ));
+
+            let can_insert_after = layout == rnote_engine::document::Layout::FixedSize
+                || (layout == rnote_engine::document::Layout::ContinuousVertical
+                    && page_num < total_pages);
+            let add_after_tooltip = if can_insert_after {
+                "Leere Seite danach einfügen"
+            } else {
+                "In diesem Seitenlayout werden leere Seiten automatisch verwaltet"
+            };
+            let add_after_btn = make_action_btn(
+                "list-add-symbolic",
+                add_after_tooltip,
+                can_insert_after,
+            );
+            add_after_btn.connect_clicked(clone!(
+                #[weak(rename_to = panel)]
+                self,
+                #[weak]
+                appwindow,
+                move |_| {
+                    if let Some(canvas) = appwindow.active_tab_canvas()
+                        && let Ok(mut engine) = canvas.try_engine_mut()
+                    {
+                        let wf = engine.insert_blank_page_after(page_num);
+                        drop(engine);
+                        canvas.emit_handle_widget_flags(wf);
+                        panel.refresh();
+                    }
+                }
+            ));
+
+            let dup_btn = make_action_btn("edit-copy-symbolic", "Seite duplizieren", true);
+            dup_btn.connect_clicked(clone!(
+                #[weak(rename_to = panel)]
+                self,
+                #[weak]
+                appwindow,
+                move |_| {
+                    if let Some(canvas) = appwindow.active_tab_canvas()
+                        && let Ok(mut engine) = canvas.try_engine_mut()
+                    {
+                        let wf = engine.duplicate_page(page_num);
+                        drop(engine);
+                        canvas.emit_handle_widget_flags(wf);
+                        panel.refresh();
+                    }
+                }
+            ));
+
+            let del_btn = make_action_btn(
+                "user-trash-symbolic",
+                "Seite löschen",
+                total_pages > 1,
+            );
+            del_btn.connect_clicked(clone!(
+                #[weak(rename_to = panel)]
+                self,
+                #[weak]
+                appwindow,
+                move |_| {
+                    if let Some(canvas) = appwindow.active_tab_canvas()
+                        && let Ok(mut engine) = canvas.try_engine_mut()
+                    {
+                        let wf = engine.delete_page(page_num);
+                        drop(engine);
+                        canvas.emit_handle_widget_flags(wf);
+                        panel.refresh();
+                    }
+                }
+            ));
+
+            actions_row.append(&up_btn);
+            actions_row.append(&down_btn);
+            actions_row.append(&add_after_btn);
+            actions_row.append(&dup_btn);
+            actions_row.append(&del_btn);
+
             imp.page_labels
                 .borrow_mut()
                 .push((page_num, page_lbl.clone()));
             card.append(&top_row);
             card.append(&thumb_btn);
+            card.append(&actions_row);
             imp.pages_box.append(&card);
 
-            jobs.push((page_idx, picture));
+            imp.thumb_jobs.borrow_mut().push(PageThumbJob {
+                page_idx,
+                card,
+                picture,
+                state: ThumbState::Pending,
+            });
         }
 
-        if jobs.is_empty() {
+        if imp.thumb_jobs.borrow().is_empty() {
             let empty_lbl = Label::new(Some(if only_bm {
                 "Keine Lesezeichen vorhanden."
             } else {
@@ -493,32 +815,26 @@ impl RnPagesPanel {
             return;
         }
 
-        // Load thumbnails sequentially in background for this generation to keep UI snappy.
         let panel_weak = self.downgrade();
-        let canvas_weak = canvas.downgrade();
-        glib::spawn_future_local(async move {
-            for (page_idx, picture) in jobs {
-                let Some(panel) = panel_weak.upgrade() else {
-                    return;
-                };
-                if panel.imp().generation.get() != generation {
-                    return;
-                }
-                let Some(canvas) = canvas_weak.upgrade() else {
-                    return;
-                };
-                let rx = canvas
-                    .engine_ref()
-                    .export_doc_page_thumbnail_png(page_idx, 240.0);
-                if let Ok(Ok(bytes)) = rx.await {
-                    if panel.imp().generation.get() != generation {
-                        return;
-                    }
-                    if let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from(&bytes)) {
-                        picture.set_paintable(Some(&texture));
-                    }
-                }
+        let remaining_ticks = std::rc::Rc::new(Cell::new(3u8));
+        imp.pages_scroller.add_tick_callback(move |_, _| {
+            let Some(panel) = panel_weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if panel.imp().generation.get() != generation {
+                return glib::ControlFlow::Break;
             }
+            let vadj = panel.imp().pages_scroller.vadjustment();
+            let max_scroll = (vadj.upper() - vadj.page_size()).max(0.0);
+            let ticks_left = remaining_ticks.get().saturating_sub(1);
+            remaining_ticks.set(ticks_left);
+            if prev_scroll > 1.0 && max_scroll + 1.0 < prev_scroll && ticks_left > 0 {
+                return glib::ControlFlow::Continue;
+            }
+            let clamped = prev_scroll.clamp(0.0, max_scroll);
+            vadj.set_value(clamped);
+            panel.load_visible_thumbnails();
+            glib::ControlFlow::Break
         });
     }
 }

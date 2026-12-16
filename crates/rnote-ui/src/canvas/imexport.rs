@@ -492,15 +492,6 @@ impl RnCanvas {
                 }
             });
         }
-        self.set_unsaved_changes(false);
-        self.set_save_in_progress(false);
-        if let Err(err) = self.discard_draft() {
-            error!(
-                "Document draft '{}' could not be discarded: {err}",
-                self.draft_file_name()
-            );
-        };
-
         if let Some(pdf_dir) = self.last_export_pdf_dir() {
             if let Some(prev) = self.imp().pdf_sync_debounce_source.borrow_mut().take() {
                 prev.remove();
@@ -517,6 +508,15 @@ impl RnCanvas {
             });
             *self.imp().pdf_sync_debounce_source.borrow_mut() = Some(id);
         }
+
+        self.set_unsaved_changes(false);
+        self.set_save_in_progress(false);
+        if let Err(err) = self.discard_draft() {
+            error!(
+                "Document draft '{}' could not be discarded: {err}",
+                self.draft_file_name()
+            );
+        };
 
         Ok(true)
     }
@@ -569,6 +569,36 @@ impl RnCanvas {
             error!("Syncing PDF to '{}' failed, Err: {e:?}", pdf_file.uri());
         } else {
             debug!("Synced PDF to '{}'", pdf_file.uri());
+        }
+    }
+
+    pub(crate) fn has_pending_or_active_pdf_sync(&self) -> bool {
+        self.imp().pdf_sync_debounce_source.borrow().is_some()
+            || self.imp().pdf_sync_in_progress.get()
+            || self.imp().pdf_sync_pending.get()
+    }
+
+    /// Cancels the 3 s debounce timer if active and awaits completion of any queued/in-flight PDF sync.
+    pub(crate) async fn flush_pending_pdf_sync(&self) {
+        let had_debounced =
+            if let Some(id) = self.imp().pdf_sync_debounce_source.borrow_mut().take() {
+                id.remove();
+                true
+            } else {
+                false
+            };
+        let needs_sync = had_debounced || self.imp().pdf_sync_pending.replace(false);
+
+        let mut waited_ms = 0u64;
+        while self.imp().pdf_sync_in_progress.get() && waited_ms < 15_000 {
+            glib::timeout_future(std::time::Duration::from_millis(50)).await;
+            waited_ms += 50;
+        }
+        if needs_sync
+            && !self.imp().pdf_sync_in_progress.get()
+            && let Some(pdf_dir) = self.last_export_pdf_dir()
+        {
+            self.sync_assigned_pdf(&pdf_dir).await;
         }
     }
 

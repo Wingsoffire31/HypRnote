@@ -140,6 +140,9 @@ impl RnAppWindow {
         self.add_action(&action_crop_image);
         let action_send_selection_to_ai = gio::SimpleAction::new("send-selection-to-ai", None);
         self.add_action(&action_send_selection_to_ai);
+        let action_convert_selection_to_latex =
+            gio::SimpleAction::new("convert-selection-to-latex", None);
+        self.add_action(&action_convert_selection_to_latex);
         let action_open_pages_panel = gio::SimpleAction::new("open-pages-panel", None);
         self.add_action(&action_open_pages_panel);
         let action_toggle_search = gio::SimpleAction::new("toggle-search", None);
@@ -1414,7 +1417,7 @@ impl RnAppWindow {
                         let prefs = rnote_engine::engine::export::SelectionExportPrefs {
                             export_format: rnote_engine::engine::export::SelectionExportFormat::Png,
                             with_background: true,
-                            with_pattern: true,
+                            with_pattern: false,
                             optimize_printing: false,
                             bitmap_scalefactor: scale,
                             jpeg_quality: 90,
@@ -1464,6 +1467,231 @@ impl RnAppWindow {
                                 appwindow.overlays().dispatch_toast_error(
                                     "Export der Auswahl wurde abgebrochen.",
                                 );
+                            }
+                        }
+                    }
+                ));
+            }
+        ));
+
+        // Transcribe handwritten selection into rendered Markdown/LaTeX TextStroke
+        let convert_latex_gen = Rc::new(Cell::new(0u64));
+        let convert_latex_toast: Rc<std::cell::RefCell<Option<adw::Toast>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let convert_latex_cancel: Rc<
+            std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+        > = Rc::new(std::cell::RefCell::new(None));
+        action_convert_selection_to_latex.connect_activate(clone!(
+            #[weak(rename_to = appwindow)]
+            self,
+            #[strong]
+            convert_latex_gen,
+            #[strong]
+            convert_latex_toast,
+            #[strong]
+            convert_latex_cancel,
+            move |_, _| {
+                let (provider, api_key, model, token_saver) =
+                    appwindow.ai_chat_panel().current_api_config();
+                if api_key.trim().is_empty() {
+                    appwindow
+                        .main_header()
+                        .ai_chat_reveal_toggle()
+                        .set_active(true);
+                    appwindow.overlays().dispatch_toast_error(&format!(
+                        "Bitte zuerst einen {}-API-Key im KI-Assistent eintragen.",
+                        provider.display_name()
+                    ));
+                    return;
+                }
+                if !crate::aichat::is_vision_model(&model) {
+                    appwindow
+                        .main_header()
+                        .ai_chat_reveal_toggle()
+                        .set_active(true);
+                    appwindow.overlays().dispatch_toast_error(
+                        "Gewähltes KI-Modell unterstützt keine Bilder — bitte ein Vision-Modell wählen.",
+                    );
+                    return;
+                }
+
+                let my_gen = convert_latex_gen.get().wrapping_add(1);
+                convert_latex_gen.set(my_gen);
+                if let Some(prev_flag) = convert_latex_cancel.borrow_mut().take() {
+                    prev_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(prev_toast) = convert_latex_toast.borrow_mut().take() {
+                    prev_toast.dismiss();
+                }
+                let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                *convert_latex_cancel.borrow_mut() = Some(std::sync::Arc::clone(&cancel_flag));
+
+                glib::spawn_future_local(clone!(
+                    #[weak]
+                    appwindow,
+                    #[strong]
+                    convert_latex_gen,
+                    #[strong]
+                    convert_latex_toast,
+                    #[strong]
+                    cancel_flag,
+                    async move {
+                        let Some(canvas) = appwindow.active_tab_canvas() else {
+                            return;
+                        };
+                        let (sel_bounds, scale) = match canvas.try_engine_ref() {
+                            Ok(engine) => {
+                                let Some(bounds) = engine.selection_bounds() else {
+                                    appwindow.overlays().dispatch_toast_error(
+                                        "Bitte zuerst einen Bereich mit dem Auswahl-Werkzeug markieren.",
+                                    );
+                                    return;
+                                };
+                                const MAX_AI_SELECTION_DIM: f64 = 2400.0;
+                                let max_dim = (bounds.extents()[0].max(bounds.extents()[1])
+                                    + 24.0)
+                                    .max(1.0);
+                                (bounds, (MAX_AI_SELECTION_DIM / max_dim).clamp(0.25, 2.0))
+                            }
+                            Err(_) => {
+                                appwindow.overlays().dispatch_toast_error(
+                                    "Canvas ist gerade beschäftigt — bitte erneut versuchen.",
+                                );
+                                return;
+                            }
+                        };
+
+                        let prefs = rnote_engine::engine::export::SelectionExportPrefs {
+                            export_format: rnote_engine::engine::export::SelectionExportFormat::Png,
+                            with_background: true,
+                            with_pattern: false,
+                            optimize_printing: false,
+                            bitmap_scalefactor: scale,
+                            jpeg_quality: 90,
+                            margin: 12.0,
+                        };
+                        let rx = match canvas.try_engine_ref() {
+                            Ok(engine) => engine.export_selection(Some(prefs)),
+                            Err(_) => return,
+                        };
+                        let bytes = match rx.await {
+                            Ok(Ok(Some(bytes))) => bytes,
+                            Ok(Ok(None)) => {
+                                if convert_latex_gen.get() == my_gen && canvas.root().is_some() {
+                                    appwindow.overlays().dispatch_toast_error(
+                                        "Keine Auswahl zum Umwandeln gefunden.",
+                                    );
+                                }
+                                return;
+                            }
+                            Ok(Err(e)) => {
+                                if convert_latex_gen.get() == my_gen && canvas.root().is_some() {
+                                    appwindow.overlays().dispatch_toast_error(&format!(
+                                        "Export der Auswahl fehlgeschlagen: {e}"
+                                    ));
+                                }
+                                return;
+                            }
+                            Err(_) => {
+                                if convert_latex_gen.get() == my_gen && canvas.root().is_some() {
+                                    appwindow.overlays().dispatch_toast_error(
+                                        "Export der Auswahl wurde abgebrochen.",
+                                    );
+                                }
+                                return;
+                            }
+                        };
+                        if convert_latex_gen.get() != my_gen || canvas.root().is_none() {
+                            return;
+                        }
+                        let Some((b64, _)) = blocking::unblock(move || {
+                            crate::aichat::prepare_selection_image(bytes)
+                        })
+                        .await
+                        else {
+                            if convert_latex_gen.get() == my_gen && canvas.root().is_some() {
+                                appwindow.overlays().dispatch_toast_error(
+                                    "Fehler beim Verarbeiten des Auswahl-Bilds.",
+                                );
+                            }
+                            return;
+                        };
+                        if convert_latex_gen.get() != my_gen || canvas.root().is_none() {
+                            return;
+                        }
+
+                        appwindow.overlays().progressbar_start_pulsing();
+                        let converting_toast = appwindow.overlays().dispatch_toast_text(
+                            "Handschrift wird in Text / LaTeX umgewandelt...",
+                            None,
+                        );
+                        *convert_latex_toast.borrow_mut() = Some(converting_toast.clone());
+                        let model_req = model.clone();
+                        let api_key_req = api_key.clone();
+                        let cancel_flag_req = std::sync::Arc::clone(&cancel_flag);
+                        let res = blocking::unblock(move || {
+                            crate::aichat::transcribe_selection_to_latex_http(
+                                provider,
+                                &api_key_req,
+                                &model_req,
+                                &b64,
+                                token_saver,
+                                &cancel_flag_req,
+                            )
+                        })
+                        .await;
+                        appwindow.overlays().progressbar_finish();
+                        converting_toast.dismiss();
+                        if convert_latex_gen.get() != my_gen || canvas.root().is_none() {
+                            return;
+                        }
+                        convert_latex_toast.borrow_mut().take();
+
+                        match res {
+                            Ok(latex_text) => {
+                                let insert_origin = Vector2::new(
+                                    sel_bounds.mins[0],
+                                    sel_bounds.maxs[1] + 16.0,
+                                );
+                                let max_width = sel_bounds.extents()[0].max(420.0);
+                                let wf_res = match canvas.try_engine_mut() {
+                                    Ok(mut engine) => engine.insert_markdown_text_at(
+                                        &latex_text,
+                                        insert_origin,
+                                        Some(max_width),
+                                    ),
+                                    Err(_) => Err(anyhow::anyhow!(
+                                        "Canvas ist gerade beschäftigt."
+                                    )),
+                                };
+                                match wf_res {
+                                    Ok(wf) => {
+                                        canvas.emit_handle_widget_flags(wf);
+                                        appwindow.overlays().dispatch_toast_text(
+                                            "Als LaTeX / Text auf die Seite eingefügt.",
+                                            crate::overlays::TEXT_TOAST_TIMEOUT_DEFAULT,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        appwindow.overlays().dispatch_toast_error(&format!(
+                                            "Einfügen fehlgeschlagen: {e}"
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if crate::aichat::is_model_not_found_error(&err) {
+                                    appwindow
+                                        .main_header()
+                                        .ai_chat_reveal_toggle()
+                                        .set_active(true);
+                                    appwindow
+                                        .ai_chat_panel()
+                                        .open_settings_and_refresh_models();
+                                }
+                                appwindow.overlays().dispatch_toast_error(&format!(
+                                    "LaTeX-Umwandlung fehlgeschlagen: {err}"
+                                ));
                             }
                         }
                     }

@@ -401,19 +401,11 @@ impl Background {
         Vector2::new(tile_width, tile_height)
     }
 
-    /// Generate the background svg, without Xml header or Svg root.
-    pub(crate) fn gen_svg(
-        &self,
-        bounds: Aabb,
-        with_pattern: bool,
-        optimize_printing: bool,
-    ) -> Result<Svg, anyhow::Error> {
-        let (color, pattern_color) = if optimize_printing {
+    fn effective_colors(&self, optimize_printing: bool) -> (Color, Color) {
+        if optimize_printing {
             if self.color.luma() > 0.5 {
-                // original background color is bright, don't invert pattern color
                 (Color::WHITE, self.pattern_color)
             } else {
-                // original background color is dark, invert pattern color
                 (
                     Color::WHITE,
                     self.pattern_color.to_inverted_brightness_color(),
@@ -421,7 +413,17 @@ impl Background {
             }
         } else {
             (self.color, self.pattern_color)
-        };
+        }
+    }
+
+    /// Generate the background svg, without Xml header or Svg root.
+    pub(crate) fn gen_svg(
+        &self,
+        bounds: Aabb,
+        with_pattern: bool,
+        optimize_printing: bool,
+    ) -> Result<Svg, anyhow::Error> {
+        let (color, pattern_color) = self.effective_colors(optimize_printing);
 
         // background color
         let mut color_rect = element::Rectangle::new().set("fill", color.to_css_color_attr());
@@ -500,7 +502,99 @@ impl Background {
         with_pattern: bool,
         optimize_printing: bool,
     ) -> anyhow::Result<()> {
-        self.gen_svg(bounds, with_pattern, optimize_printing)?
-            .draw_to_cairo(cx)
+        let (color, pattern_color) = self.effective_colors(optimize_printing);
+        let min_x = bounds.mins[0];
+        let min_y = bounds.mins[1];
+        let max_x = bounds.maxs[0];
+        let max_y = bounds.maxs[1];
+
+        cx.save()?;
+        if !(with_pattern
+            && matches!(
+                self.pattern,
+                PatternStyle::IsometricGrid | PatternStyle::IsometricDots
+            ))
+        {
+            cx.set_source_rgba(color.r, color.g, color.b, color.a);
+            cx.rectangle(min_x, min_y, bounds.extents()[0], bounds.extents()[1]);
+            cx.fill()?;
+        }
+
+        if with_pattern {
+            let x_step = self.pattern_size[0].max(1.0);
+            let y_step = self.pattern_size[1].max(1.0);
+            cx.set_source_rgba(
+                pattern_color.r,
+                pattern_color.g,
+                pattern_color.b,
+                pattern_color.a,
+            );
+            cx.set_line_width(Self::LINE_WIDTH);
+
+            match self.pattern {
+                PatternStyle::None => {}
+                PatternStyle::Lines => {
+                    let start_y = (min_y / y_step).floor() * y_step;
+                    let steps = (((max_y - start_y) / y_step).ceil().max(0.0) as usize).min(4000);
+                    for i in 0..=steps {
+                        let y = start_y + i as f64 * y_step;
+                        cx.move_to(min_x, y);
+                        cx.line_to(max_x, y);
+                    }
+                    cx.stroke()?;
+                }
+                PatternStyle::Grid => {
+                    let start_x = (min_x / x_step).floor() * x_step;
+                    let start_y = (min_y / y_step).floor() * y_step;
+                    let x_steps =
+                        (((max_x - start_x) / x_step).ceil().max(0.0) as usize).min(4000);
+                    let y_steps =
+                        (((max_y - start_y) / y_step).ceil().max(0.0) as usize).min(4000);
+                    for i in 0..=x_steps {
+                        let x = start_x + i as f64 * x_step;
+                        cx.move_to(x, min_y);
+                        cx.line_to(x, max_y);
+                    }
+                    for j in 0..=y_steps {
+                        let y = start_y + j as f64 * y_step;
+                        cx.move_to(min_x, y);
+                        cx.line_to(max_x, y);
+                    }
+                    cx.stroke()?;
+                }
+                PatternStyle::Dots => {
+                    let start_x = (min_x / x_step).floor() * x_step;
+                    let start_y = (min_y / y_step).floor() * y_step;
+                    let mut x_steps =
+                        (((max_x - start_x) / x_step).ceil().max(0.0) as usize).min(1000);
+                    let mut y_steps =
+                        (((max_y - start_y) / y_step).ceil().max(0.0) as usize).min(1000);
+                    const MAX_DOTS: usize = 25_000;
+                    let stride = ((((x_steps + 1) * (y_steps + 1)) as f64 / MAX_DOTS as f64)
+                        .sqrt()
+                        .ceil() as usize)
+                        .max(1);
+                    let radius = Self::DOTS_WIDTH * 0.5;
+                    x_steps /= stride;
+                    y_steps /= stride;
+                    for i in 0..=x_steps {
+                        let x = start_x + (i * stride) as f64 * x_step + radius;
+                        for j in 0..=y_steps {
+                            let y = start_y + (j * stride) as f64 * y_step + radius;
+                            cx.new_sub_path();
+                            cx.arc(x, y, radius, 0.0, std::f64::consts::TAU);
+                        }
+                    }
+                    cx.fill()?;
+                }
+                PatternStyle::IsometricGrid | PatternStyle::IsometricDots => {
+                    self.gen_svg(bounds, true, optimize_printing)?
+                        .draw_to_cairo(cx)?;
+                }
+            }
+        }
+
+        cx.restore()?;
+        Ok(())
     }
 }

@@ -431,6 +431,12 @@ pub(crate) async fn dialog_close_window(appwindow: &RnAppWindow) {
     };
 
     if close {
+        if appwindow.tabs_any_pdf_sync_pending() {
+            appwindow.begin_close_with_pdf_sync();
+            appwindow.overlays().progressbar_start_pulsing();
+            appwindow.flush_all_tabs_pdf_sync().await;
+            appwindow.overlays().progressbar_finish();
+        }
         appwindow.close_force();
     }
 }

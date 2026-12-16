@@ -1030,6 +1030,32 @@ impl Typewriter {
             );
         }
     }
+
+    /// Returns the currently modified `TextStroke` key, if any, without mutating state.
+    pub(crate) fn active_stroke_key(&self) -> Option<StrokeKey> {
+        if let TypewriterState::Modifying { stroke_key, .. } = self.state {
+            Some(stroke_key)
+        } else {
+            None
+        }
+    }
+
+    /// If a `TextStroke` is currently being modified, clears modifying state and returns its key.
+    /// Keeps `blink_task_handle` intact while the Typewriter pen remains active.
+    pub(crate) fn take_active_stroke_key(
+        &mut self,
+        store: &mut crate::StrokeStore,
+        camera: &Camera,
+    ) -> Option<StrokeKey> {
+        if let TypewriterState::Modifying { stroke_key, .. } = self.state {
+            self.state = TypewriterState::Idle;
+            self.cursor_visible = true;
+            Self::set_stroke_editing(store, stroke_key, false, camera);
+            Some(stroke_key)
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(feature = "ui")]

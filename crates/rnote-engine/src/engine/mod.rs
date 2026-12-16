@@ -679,24 +679,42 @@ impl Engine {
         self.store.update_latest_history_entry(now)
     }
 
+    fn ensure_fixed_size_covers_strokes(&mut self) {
+        if self.document.config.layout != Layout::FixedSize {
+            return;
+        }
+        use rnote_compose::shapes::Shapeable;
+        let format_h = self.document.config.format.height().max(1.0);
+        let max_y = self
+            .store
+            .stroke_keys_unordered()
+            .into_iter()
+            .filter_map(|k| self.store.get_stroke_ref(k).map(|s| s.bounds().maxs[1]))
+            .fold(0.0_f64, f64::max);
+        let needed_height = ((max_y.max(1.0)) / format_h).ceil().max(1.0) * format_h;
+        if needed_height > self.document.height {
+            self.document.height = needed_height;
+        }
+    }
+
     /// Undo the latest changes.
     pub fn undo(&mut self, now: Instant) -> WidgetFlags {
         self.search_highlight_matches.clear();
         self.search_active_match = None;
-        self.store.undo(now)
-            | self.doc_resize_autoexpand()
-            | self.current_pen_update_state()
-            | self.update_rendering_current_viewport()
+        let mut wf = self.store.undo(now) | self.doc_resize_autoexpand();
+        self.ensure_fixed_size_covers_strokes();
+        wf |= self.current_pen_update_state() | self.update_rendering_current_viewport();
+        wf
     }
 
     /// Redo the latest changes.
     pub fn redo(&mut self, now: Instant) -> WidgetFlags {
         self.search_highlight_matches.clear();
         self.search_active_match = None;
-        self.store.redo(now)
-            | self.doc_resize_autoexpand()
-            | self.current_pen_update_state()
-            | self.update_rendering_current_viewport()
+        let mut wf = self.store.redo(now) | self.doc_resize_autoexpand();
+        self.ensure_fixed_size_covers_strokes();
+        wf |= self.current_pen_update_state() | self.update_rendering_current_viewport();
+        wf
     }
 
     pub fn can_undo(&self) -> bool {
@@ -2118,6 +2136,484 @@ impl Engine {
         widget_flags.refresh_ui = true;
         Ok(widget_flags)
     }
+
+    /// Inserts a rendered Markdown/LaTeX `TextStroke` at `origin` with contrast-matched ink color
+    /// and selects it so the user can move or resize it immediately.
+    pub fn insert_markdown_text_at(
+        &mut self,
+        markdown_text: &str,
+        origin: Vector2,
+        max_width: Option<f64>,
+    ) -> anyhow::Result<WidgetFlags> {
+        use crate::strokes::Content;
+        use crate::strokes::textstroke::TextStroke;
+
+        let content = markdown_text.trim();
+        if content.is_empty() {
+            anyhow::bail!("Markdown/LaTeX text must not be empty");
+        }
+
+        let format_w = self.document.config.format.width().max(200.0);
+        let max_w = max_width
+            .unwrap_or((format_w - 96.0).max(200.0))
+            .max(180.0);
+
+        let mut style = TextStyle::default();
+        style.font_size = 16.0;
+        style.markdown_enabled = true;
+        style.set_max_width(Some(max_w));
+        let bg = self.document.config.background.color;
+        let bg_luma = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
+        style.color = if bg_luma < 0.45 {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        };
+
+        let mut stroke = TextStroke::new(content.to_string(), origin, style);
+        stroke.update_geometry();
+        let key = self.store.insert_stroke(Stroke::TextStroke(stroke), None);
+        self.store.update_geometry_for_stroke(key);
+
+        let prev_sel = self.store.selection_keys_unordered();
+        if !prev_sel.is_empty() {
+            self.store.set_selected_keys(&prev_sel, false);
+        }
+        self.store.set_selected(key, true);
+
+        let mut widget_flags = self.doc_resize_autoexpand()
+            | self.current_pen_update_state()
+            | self.record(Instant::now())
+            | self.update_rendering_current_viewport();
+        widget_flags.store_modified = true;
+        widget_flags.redraw = true;
+        widget_flags.resize = true;
+        widget_flags.refresh_ui = true;
+        Ok(widget_flags)
+    }
+
+    fn stroke_keys_on_page(&self, page_bounds: Aabb) -> Vec<StrokeKey> {
+        use rnote_compose::shapes::Shapeable;
+        self.store
+            .keys_sorted_chrono_intersecting_bounds(page_bounds)
+            .into_iter()
+            .filter(|&k| {
+                !self.store.trashed(k).unwrap_or(false)
+                    && self.store.get_stroke_ref(k).is_some_and(|s| {
+                        let c = s.bounds().center();
+                        c[1] >= page_bounds.mins[1]
+                            && c[1] < page_bounds.maxs[1]
+                            && c[0] >= page_bounds.mins[0] - 1.0
+                            && c[0] < page_bounds.maxs[0] + 1.0
+                    })
+            })
+            .collect()
+    }
+
+    fn stroke_keys_in_column_from_y_downward(&self, page_bounds: Aabb) -> Vec<StrokeKey> {
+        use rnote_compose::shapes::Shapeable;
+        let eps = 1.0;
+        self.store
+            .stroke_keys_unordered()
+            .into_iter()
+            .filter(|&k| {
+                self.store.get_stroke_ref(k).is_some_and(|s| {
+                    let c = s.bounds().center();
+                    c[0] >= page_bounds.mins[0] - eps
+                        && c[0] <= page_bounds.maxs[0] + eps
+                        && c[1] >= page_bounds.maxs[1]
+                })
+            })
+            .collect()
+    }
+
+    /// Inserts a blank page after `page_num` (1-based) by shifting subsequent content down.
+    pub fn insert_blank_page_after(&mut self, page_num: usize) -> WidgetFlags {
+        let pages = self.navigation_pages_bounds();
+        let Some(&page_bounds) = page_num.checked_sub(1).and_then(|i| pages.get(i)) else {
+            return WidgetFlags::default();
+        };
+        let format_h = self.document.config.format.height().max(1.0);
+        let shift_keys = self.stroke_keys_in_column_from_y_downward(page_bounds);
+        if self.document.config.layout != Layout::FixedSize && shift_keys.is_empty() {
+            return WidgetFlags::default();
+        }
+        if !shift_keys.is_empty() {
+            let offset = Vector2::new(0.0, format_h);
+            self.store.translate_strokes(&shift_keys, offset);
+            self.store.translate_strokes_images(&shift_keys, offset);
+            self.store.update_geometry_for_strokes(&shift_keys);
+        }
+        if self.document.config.layout == Layout::FixedSize {
+            self.document.add_page_fixed_size();
+        }
+        if self.document.config.layout != Layout::SemiInfinite {
+            for bm in &mut self.document.bookmarks {
+                if bm.page > page_num {
+                    bm.page += 1;
+                }
+            }
+            for entry in &mut self.document.vision_search_index {
+                if entry.page > page_num {
+                    entry.page += 1;
+                }
+            }
+        }
+        let mut wf = self.doc_resize_autoexpand()
+            | self.current_pen_update_state()
+            | self.record(Instant::now())
+            | self.update_rendering_current_viewport();
+        wf.store_modified = true;
+        wf.redraw = true;
+        wf.resize = true;
+        wf.refresh_ui = true;
+        wf
+    }
+
+    /// Duplicates `page_num` (1-based) directly below itself and shifts later pages down.
+    pub fn duplicate_page(&mut self, page_num: usize) -> WidgetFlags {
+        use rnote_compose::Transformable;
+
+        let pages = self.navigation_pages_bounds();
+        let Some(&page_bounds) = page_num.checked_sub(1).and_then(|i| pages.get(i)) else {
+            return WidgetFlags::default();
+        };
+        let format_h = self.document.config.format.height().max(1.0);
+        let source_keys = self.stroke_keys_on_page(page_bounds);
+        let source_content = self.store.fetch_stroke_content(&source_keys);
+
+        let shift_keys = self.stroke_keys_in_column_from_y_downward(page_bounds);
+        let offset = Vector2::new(0.0, format_h);
+        if !shift_keys.is_empty() {
+            self.store.translate_strokes(&shift_keys, offset);
+            self.store.translate_strokes_images(&shift_keys, offset);
+            self.store.update_geometry_for_strokes(&shift_keys);
+        }
+
+        for ls in source_content.strokes {
+            let mut cloned = (*ls.stroke).clone();
+            cloned.translate(offset);
+            let k = self.store.insert_stroke(cloned, Some(ls.layer));
+            self.store.update_geometry_for_stroke(k);
+        }
+
+        if self.document.config.layout == Layout::FixedSize {
+            self.document.add_page_fixed_size();
+        }
+        for bm in &mut self.document.bookmarks {
+            if bm.page > page_num {
+                bm.page += 1;
+            }
+        }
+        for entry in &mut self.document.vision_search_index {
+            if entry.page > page_num {
+                entry.page += 1;
+            }
+        }
+        let mut wf = self.doc_resize_autoexpand()
+            | self.current_pen_update_state()
+            | self.record(Instant::now())
+            | self.update_rendering_current_viewport();
+        wf.store_modified = true;
+        wf.redraw = true;
+        wf.resize = true;
+        wf.refresh_ui = true;
+        wf
+    }
+
+    /// Moves `page_num` (1-based) by `delta` (`-1` or `+1`) by swapping page contents.
+    pub fn move_page(&mut self, page_num: usize, delta: isize) -> WidgetFlags {
+        let pages = self.navigation_pages_bounds();
+        let target_isize = page_num as isize + delta;
+        if page_num == 0 || target_isize < 1 || target_isize as usize > pages.len() || delta == 0 {
+            return WidgetFlags::default();
+        }
+        let target_page = target_isize as usize;
+        let src_bounds = pages[page_num - 1];
+        let dst_bounds = pages[target_page - 1];
+        let src_keys = self.stroke_keys_on_page(src_bounds);
+        let dst_keys = self.stroke_keys_on_page(dst_bounds);
+        let to_dst = dst_bounds.mins - src_bounds.mins;
+        let to_src = src_bounds.mins - dst_bounds.mins;
+
+        if !src_keys.is_empty() {
+            self.store.translate_strokes(&src_keys, to_dst);
+            self.store.translate_strokes_images(&src_keys, to_dst);
+            self.store.update_geometry_for_strokes(&src_keys);
+        }
+        if !dst_keys.is_empty() {
+            self.store.translate_strokes(&dst_keys, to_src);
+            self.store.translate_strokes_images(&dst_keys, to_src);
+            self.store.update_geometry_for_strokes(&dst_keys);
+        }
+
+        for bm in &mut self.document.bookmarks {
+            if bm.page == page_num {
+                bm.page = target_page;
+            } else if bm.page == target_page {
+                bm.page = page_num;
+            }
+        }
+        self.document.bookmarks.sort_by_key(|b| b.page);
+
+        for entry in &mut self.document.vision_search_index {
+            if entry.page == page_num {
+                entry.page = target_page;
+            } else if entry.page == target_page {
+                entry.page = page_num;
+            }
+        }
+        self.document.vision_search_index.sort_by_key(|e| e.page);
+
+        let mut wf = self.doc_resize_autoexpand()
+            | self.current_pen_update_state()
+            | self.record(Instant::now())
+            | self.update_rendering_current_viewport();
+        wf.store_modified = true;
+        wf.redraw = true;
+        wf.resize = true;
+        wf.refresh_ui = true;
+        wf
+    }
+
+    /// Deletes `page_num` (1-based) if the document has more than one page, shifting later pages up.
+    pub fn delete_page(&mut self, page_num: usize) -> WidgetFlags {
+        let pages = self.navigation_pages_bounds();
+        if pages.len() <= 1 {
+            return WidgetFlags::default();
+        }
+        let Some(&page_bounds) = page_num.checked_sub(1).and_then(|i| pages.get(i)) else {
+            return WidgetFlags::default();
+        };
+        let format_h = self.document.config.format.height().max(1.0);
+        let to_trash = self.stroke_keys_on_page(page_bounds);
+        if !to_trash.is_empty() {
+            self.store.set_trashed_keys(&to_trash, true);
+        }
+        let shift_keys = self.stroke_keys_in_column_from_y_downward(page_bounds);
+        if !shift_keys.is_empty() {
+            let offset = Vector2::new(0.0, -format_h);
+            self.store.translate_strokes(&shift_keys, offset);
+            self.store.translate_strokes_images(&shift_keys, offset);
+            self.store.update_geometry_for_strokes(&shift_keys);
+        }
+        if self.document.config.layout == Layout::FixedSize {
+            self.document.remove_page_fixed_size();
+        }
+        self.document.bookmarks.retain(|b| b.page != page_num);
+        for bm in &mut self.document.bookmarks {
+            if bm.page > page_num {
+                bm.page -= 1;
+            }
+        }
+        self.document
+            .vision_search_index
+            .retain(|e| e.page != page_num);
+        for entry in &mut self.document.vision_search_index {
+            if entry.page > page_num {
+                entry.page -= 1;
+            }
+        }
+        let mut wf = self.doc_resize_autoexpand()
+            | self.current_pen_update_state()
+            | self.record(Instant::now())
+            | self.update_rendering_current_viewport();
+        wf.store_modified = true;
+        wf.redraw = true;
+        wf.resize = true;
+        wf.refresh_ui = true;
+        wf
+    }
+
+    /// Converts plain `text` into handwritten `BrushStroke` paths at `origin` and selects them.
+    /// When `color_override` / `width_override` are `None`, inherits the user's active brush settings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_handwriting_text(
+        &mut self,
+        text: &str,
+        origin: Vector2,
+        font_size: f64,
+        max_width: Option<f64>,
+        handwriting_style: crate::handwriting::HandwritingStyle,
+        custom_font: Option<&crate::handwriting::CustomHandwritingFont>,
+        color_override: Option<Color>,
+        width_override: Option<f64>,
+    ) -> anyhow::Result<WidgetFlags> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Handwriting text must not be empty");
+        }
+        let (mut brush_style, layer) = {
+            let cfg = self.config.read();
+            (
+                cfg.pens_config.brush_config.style_for_current_options(),
+                cfg.pens_config.brush_config.layer_for_current_options(),
+            )
+        };
+        if let Some(color) = color_override {
+            brush_style.set_stroke_color(color);
+        }
+        if let Some(w) = width_override {
+            brush_style.set_stroke_width(w.clamp(0.2, 50.0));
+        }
+
+        let format_w = self.document.config.format.width().max(200.0);
+        let wrap_w = max_width
+            .unwrap_or((format_w - 96.0).max(200.0))
+            .max(160.0);
+        let strokes = crate::handwriting::generate_handwriting_strokes(
+            trimmed,
+            origin,
+            font_size,
+            wrap_w,
+            handwriting_style,
+            custom_font,
+            brush_style,
+        );
+        if strokes.is_empty() {
+            anyhow::bail!("No handwriting strokes generated from text");
+        }
+
+        let prev_sel = self.store.selection_keys_unordered();
+        if !prev_sel.is_empty() {
+            self.store.set_selected_keys(&prev_sel, false);
+        }
+        for s in strokes {
+            let key = self.store.insert_stroke(s, Some(layer));
+            self.store.update_geometry_for_stroke(key);
+            self.store.set_selected(key, true);
+        }
+
+        let mut wf = self.doc_resize_autoexpand()
+            | self.current_pen_update_state()
+            | self.record(Instant::now())
+            | self.update_rendering_current_viewport();
+        wf.store_modified = true;
+        wf.redraw = true;
+        wf.resize = true;
+        wf.refresh_ui = true;
+        Ok(wf)
+    }
+
+    /// Converts the currently edited Typewriter `TextStroke` (or all currently selected
+    /// `TextStroke`s) in-place into handwritten `BrushStroke`s, trashing the original text strokes.
+    pub fn convert_active_text_to_handwriting(
+        &mut self,
+        handwriting_style: crate::handwriting::HandwritingStyle,
+        custom_font: Option<&crate::handwriting::CustomHandwritingFont>,
+        use_active_brush_style: bool,
+    ) -> anyhow::Result<WidgetFlags> {
+        use rnote_compose::shapes::Shapeable;
+
+        let active_tw_key = if let Pen::Typewriter(tw) = self.penholder.current_pen_ref() {
+            tw.active_stroke_key()
+        } else {
+            None
+        };
+
+        let target_keys: Vec<StrokeKey> = if let Some(key) = active_tw_key {
+            vec![key]
+        } else {
+            self.store
+                .selection_keys_unordered()
+                .into_iter()
+                .filter(|&k| matches!(self.store.get_stroke_ref(k), Some(Stroke::TextStroke(_))))
+                .collect()
+        };
+
+        if target_keys.is_empty() {
+            anyhow::bail!("Bitte zuerst ein Textfeld bearbeiten oder einen Text auswählen.");
+        }
+
+        let (base_brush_style, layer) = {
+            let cfg = self.config.read();
+            (
+                cfg.pens_config.brush_config.style_for_current_options(),
+                cfg.pens_config.brush_config.layer_for_current_options(),
+            )
+        };
+        let format_w = self.document.config.format.width().max(200.0);
+
+        // Validate and generate all handwriting strokes before mutating any Typewriter or Store state.
+        let mut prepared: Vec<(StrokeKey, Vec<Stroke>)> = Vec::new();
+        for key in target_keys {
+            let Some(Stroke::TextStroke(ts)) = self.store.get_stroke_ref(key) else {
+                continue;
+            };
+            let trimmed = ts.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let text = trimmed.to_string();
+            let origin = ts.bounds().mins;
+            let hw_font_size = (ts.text_style.font_size * 1.45).clamp(16.0, 96.0);
+            let wrap_w = ts
+                .text_style
+                .max_width()
+                .unwrap_or((format_w - origin[0] - 48.0).max(200.0))
+                .max(120.0);
+            let text_color = ts.text_style.color;
+
+            let mut brush_style = base_brush_style.clone();
+            if !use_active_brush_style {
+                brush_style.set_stroke_color(text_color);
+                brush_style.set_stroke_width((hw_font_size * 0.08).clamp(1.4, 5.0));
+            }
+
+            let strokes = crate::handwriting::generate_handwriting_strokes(
+                &text,
+                origin,
+                hw_font_size,
+                wrap_w,
+                handwriting_style,
+                custom_font,
+                brush_style,
+            );
+            if !strokes.is_empty() {
+                prepared.push((key, strokes));
+            }
+        }
+
+        if prepared.is_empty() {
+            anyhow::bail!("Der Text ist leer oder enthält keine darstellbaren Zeichen.");
+        }
+
+        if active_tw_key.is_some()
+            && let Pen::Typewriter(tw) = self.penholder.current_pen_mut()
+        {
+            tw.take_active_stroke_key(&mut self.store, &self.camera);
+        }
+
+        let mut inserted_keys = Vec::new();
+        for (old_key, strokes) in prepared {
+            self.store.set_trashed_keys(&[old_key], true);
+            for s in strokes {
+                let new_key = self.store.insert_stroke(s, Some(layer));
+                self.store.update_geometry_for_stroke(new_key);
+                inserted_keys.push(new_key);
+            }
+        }
+
+        let mut wf = self.change_pen_style(PenStyle::Selector);
+        let prev_sel = self.store.selection_keys_unordered();
+        if !prev_sel.is_empty() {
+            self.store.set_selected_keys(&prev_sel, false);
+        }
+        self.store.set_selected_keys(&inserted_keys, true);
+
+        wf |= self.doc_resize_autoexpand()
+            | self.current_pen_update_state()
+            | self.record(Instant::now())
+            | self.update_rendering_current_viewport();
+        if active_tw_key.is_some() {
+            wf.enable_text_input = Some(false);
+        }
+        wf.store_modified = true;
+        wf.redraw = true;
+        wf.resize = true;
+        wf.refresh_ui = true;
+        Ok(wf)
+    }
 }
 
 #[cfg(test)]
@@ -2386,6 +2882,64 @@ mod navigation_bookmarks_tests {
         let parsed: Document = ijson::from_value(&val).expect("deserialize doc");
         assert_eq!(parsed.vision_search_index.len(), 1);
     }
+
+    #[test]
+    fn insert_markdown_text_at_selects_and_inserts_stroke() {
+        let mut engine = Engine::default();
+        let wf = engine
+            .insert_markdown_text_at("$$E = mc^2$$", Vector2::new(80.0, 120.0), Some(300.0))
+            .expect("insert markdown");
+        assert!(wf.store_modified);
+        assert_eq!(engine.store.n_strokes(), 1);
+        assert_eq!(engine.store.selection_keys_unordered().len(), 1);
+    }
+
+    #[test]
+    fn page_management_insert_duplicate_move_and_delete() {
+        let mut engine = Engine::default();
+        engine.document.config.layout = Layout::FixedSize;
+        let format_h = engine.document.config.format.height();
+        engine.document.height = format_h * 2.0;
+
+        let s1 = TextStroke::new(
+            "PageOneMarker".to_string(),
+            Vector2::new(60.0, 60.0),
+            TextStyle::default(),
+        );
+        let s2 = TextStroke::new(
+            "PageTwoMarker".to_string(),
+            Vector2::new(60.0, format_h + 60.0),
+            TextStyle::default(),
+        );
+        let k1 = engine.store.insert_stroke(Stroke::TextStroke(s1), None);
+        let k2 = engine.store.insert_stroke(Stroke::TextStroke(s2), None);
+        engine.store.update_geometry_for_strokes(&[k1, k2]);
+        let _ = engine.set_bookmark(2, "BM2".to_string(), None);
+
+        // Insert blank page after page 1 -> PageTwoMarker moves to page 3, bookmark shifts to 3.
+        let _ = engine.insert_blank_page_after(1);
+        assert_eq!(engine.navigation_pages_bounds().len(), 3);
+        assert_eq!(engine.search_text_detailed("PageTwoMarker")[0].page, 3);
+        assert_eq!(engine.bookmarks()[0].page, 3);
+
+        // Move page 3 up to page 2.
+        let _ = engine.move_page(3, -1);
+        assert_eq!(engine.search_text_detailed("PageTwoMarker")[0].page, 2);
+        assert_eq!(engine.bookmarks()[0].page, 2);
+
+        // Duplicate page 1 -> produces 4 pages, PageOneMarker now on pages 1 & 2, PageTwoMarker on page 3.
+        let _ = engine.duplicate_page(1);
+        assert_eq!(engine.navigation_pages_bounds().len(), 4);
+        assert_eq!(engine.search_text_detailed("PageOneMarker").len(), 2);
+        assert_eq!(engine.search_text_detailed("PageTwoMarker")[0].page, 3);
+
+        // Delete duplicated page 2 -> back to 3 pages and PageTwoMarker back on page 2.
+        let _ = engine.delete_page(2);
+        assert_eq!(engine.navigation_pages_bounds().len(), 3);
+        assert_eq!(engine.search_text_detailed("PageOneMarker").len(), 1);
+        assert_eq!(engine.search_text_detailed("PageTwoMarker")[0].page, 2);
+        assert_eq!(engine.bookmarks()[0].page, 2);
+    }
 }
 
 #[cfg(test)]
@@ -2468,5 +3022,105 @@ mod shape_hitbox_tests {
             .sample_color_at(Vector2::new(120.0, 120.0))
             .expect("foreground sample");
         assert!(fg.g > 0.7 && fg.r < 0.25 && fg.b < 0.4);
+    }
+
+    #[test]
+    fn export_selection_png_works_for_handwritten_brushstroke() {
+        use crate::engine::export::{SelectionExportFormat, SelectionExportPrefs};
+        use crate::strokes::BrushStroke;
+        use rnote_compose::PenPath;
+        use rnote_compose::penpath::Segment;
+
+        let mut engine = Engine::default();
+        let path = PenPath::new_w_segments(
+            Element::new(Vector2::new(40.0, 40.0), 0.5),
+            vec![
+                Segment::LineTo {
+                    end: Element::new(Vector2::new(120.0, 80.0), 0.5),
+                },
+                Segment::LineTo {
+                    end: Element::new(Vector2::new(160.0, 45.0), 0.5),
+                },
+            ],
+        );
+        let k = engine.store.insert_stroke(
+            Stroke::BrushStroke(BrushStroke::from_penpath(path, rnote_compose::Style::default())),
+            None,
+        );
+        engine.store.update_geometry_for_stroke(k);
+        engine.store.set_selected(k, true);
+
+        let prefs = SelectionExportPrefs {
+            export_format: SelectionExportFormat::Png,
+            with_background: true,
+            with_pattern: true,
+            optimize_printing: false,
+            bitmap_scalefactor: 1.0,
+            jpeg_quality: 90,
+            margin: 12.0,
+        };
+        let rx = engine.export_selection(Some(prefs));
+        let bytes = futures::executor::block_on(rx)
+            .expect("oneshot ok")
+            .expect("export ok")
+            .expect("non-empty selection bytes");
+        assert!(bytes.starts_with(b"\x89PNG"));
+
+        // Also test at deep notebook coordinates with grid background pattern.
+        use crate::document::background::PatternStyle;
+        engine.document.config.background.pattern = PatternStyle::Grid;
+        let deep_path = PenPath::new_w_segments(
+            Element::new(Vector2::new(80.0, 45_000.0), 0.5),
+            vec![Segment::LineTo {
+                end: Element::new(Vector2::new(260.0, 45_090.0), 0.5),
+            }],
+        );
+        let k_deep = engine.store.insert_stroke(
+            Stroke::BrushStroke(BrushStroke::from_penpath(
+                deep_path,
+                rnote_compose::Style::default(),
+            )),
+            None,
+        );
+        engine.store.update_geometry_for_stroke(k_deep);
+        engine.store.set_selected(k, false);
+        engine.store.set_selected(k_deep, true);
+
+        let rx_deep = engine.export_selection(Some(prefs));
+        let deep_bytes = futures::executor::block_on(rx_deep)
+            .expect("oneshot ok")
+            .expect("deep export ok")
+            .expect("non-empty deep selection bytes");
+        assert!(deep_bytes.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn convert_active_text_to_handwriting_replaces_selected_text() {
+        let mut engine = Engine::default();
+        let ts = crate::strokes::TextStroke::new(
+            "Hallo HypRnote".to_string(),
+            Vector2::new(60.0, 80.0),
+            TextStyle::default(),
+        );
+        let text_key = engine.store.insert_stroke(Stroke::TextStroke(ts), None);
+        engine.store.update_geometry_for_stroke(text_key);
+        engine.store.set_selected(text_key, true);
+
+        let wf = engine
+            .convert_active_text_to_handwriting(
+                crate::handwriting::HandwritingStyle::Cursive,
+                None,
+                true,
+            )
+            .expect("conversion succeeds");
+
+        assert!(wf.store_modified);
+        assert_eq!(engine.store.trashed(text_key), Some(true));
+        let sel = engine.store.selection_keys_unordered();
+        assert!(!sel.is_empty());
+        assert!(sel.iter().all(|&k| matches!(
+            engine.store.get_stroke_ref(k),
+            Some(Stroke::BrushStroke(_))
+        )));
     }
 }

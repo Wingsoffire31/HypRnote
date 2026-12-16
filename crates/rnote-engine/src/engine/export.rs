@@ -1,13 +1,17 @@
 // Imports
-use super::{Engine, StrokeContent};
+use super::{Engine, EngineSnapshot, StrokeContent};
+use super::strokecontent::LayeredStroke;
 use crate::fileformats::rnoteformat::RnoteFile;
 use crate::fileformats::{FileFormatSaver, xoppformat};
 use anyhow::Context;
 use futures::channel::oneshot;
+use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::math::Vector2;
 use rayon::prelude::*;
 use rnote_compose::SplitOrder;
 use rnote_compose::Transformable;
+use rnote_compose::ext::AabbExt;
+use rnote_compose::shapes::Shapeable;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::sync::Arc;
@@ -465,14 +469,16 @@ impl Engine {
         let (oneshot_sender, oneshot_receiver) = oneshot::channel::<anyhow::Result<Vec<u8>>>();
         let doc_export_prefs =
             doc_export_prefs_override.unwrap_or(self.config.read().export_prefs.doc_export_prefs);
-        let pages_content = self.extract_pages_content(doc_export_prefs.page_order);
-        let format_size = self.document.config.format.size();
-        let format_dpi = self.document.config.format.dpi();
+        let snapshot = self.take_snapshot();
+        let format_size = snapshot.document.config.format.size();
+        let format_dpi = snapshot.document.config.format.dpi();
 
         if let Err(e) = std::thread::Builder::new()
             .name("rnote-pdf-export".into())
             .spawn(move || {
                 let result = || -> anyhow::Result<Vec<u8>> {
+                    let pages_content =
+                        extract_pages_content_from_snapshot(&snapshot, doc_export_prefs.page_order);
                     let target_surface = cairo::PdfSurface::for_stream(
                         format_size[0] * (PT_IN_INCH / format_dpi),
                         format_size[1] * (PT_IN_INCH / format_dpi),
@@ -987,13 +993,7 @@ impl Engine {
                 let Some(content) = content else {
                     return Ok(None);
                 };
-                let Some(svg) = content.gen_svg(
-                    selection_export_prefs.with_background,
-                    selection_export_prefs.with_pattern,
-                    selection_export_prefs.optimize_printing,
-                    selection_export_prefs.margin,
-                )?
-                else {
+                let Some(bounds) = content.bounds() else {
                     return Ok(None);
                 };
                 let image_format = match selection_export_prefs.export_format {
@@ -1006,12 +1006,34 @@ impl Engine {
                     SelectionExportFormat::Jpeg => image::ImageFormat::Jpeg,
                 };
 
+                let bounds_loosened = bounds.loosened(selection_export_prefs.margin);
+                // Cap pixel dimensions so large or zoomed selections never trigger Cairo NoMemory.
+                const MAX_SELECTION_BITMAP_DIM: f64 = 4096.0;
+                let max_extent = bounds_loosened
+                    .extents()[0]
+                    .max(bounds_loosened.extents()[1])
+                    .max(1.0);
+                let max_safe_scale = (MAX_SELECTION_BITMAP_DIM / max_extent).min(4.0);
+                let scale = selection_export_prefs
+                    .bitmap_scalefactor
+                    .clamp(0.01, max_safe_scale.max(0.01));
+
                 Ok(Some(
-                    svg.gen_image(selection_export_prefs.bitmap_scalefactor)?
-                        .into_encoded_bytes(
-                            image_format,
-                            Some(selection_export_prefs.jpeg_quality),
-                        )?,
+                    crate::Image::gen_with_cairo(
+                        |cairo_cx| {
+                            content.draw_to_cairo(
+                                cairo_cx,
+                                selection_export_prefs.with_background,
+                                selection_export_prefs.with_pattern,
+                                selection_export_prefs.optimize_printing,
+                                selection_export_prefs.margin,
+                                scale,
+                            )
+                        },
+                        bounds_loosened,
+                        scale,
+                    )?
+                    .into_encoded_bytes(image_format, Some(selection_export_prefs.jpeg_quality))?,
                 ))
             };
             if oneshot_sender.send(result()).is_err() {
@@ -1106,4 +1128,58 @@ impl Engine {
 
         oneshot_receiver
     }
+}
+
+/// Extracts per-page [`StrokeContent`] from an [`EngineSnapshot`] inside a background thread so
+/// the GTK main thread only pays for taking the `Arc`-backed snapshot.
+fn extract_pages_content_from_snapshot(
+    snapshot: &EngineSnapshot,
+    page_order: SplitOrder,
+) -> Vec<StrokeContent> {
+    let mut entries = snapshot
+        .stroke_components
+        .iter()
+        .map(|(key, stroke)| {
+            let chrono = snapshot.chrono_components.get(key);
+            let layer = chrono.map(|c| c.layer).unwrap_or_default();
+            let t = chrono.map(|c| c.t()).unwrap_or(0);
+            (layer, t, stroke.bounds(), Arc::clone(stroke))
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let format_size = snapshot.document.config.format.size();
+    let doc_bounds = snapshot.document.bounds();
+    let mut pages_bounds = doc_bounds
+        .split_extended_origin_aligned(format_size, page_order)
+        .into_iter()
+        .filter(|page_bounds| {
+            entries.iter().any(|(_, _, stroke_bounds, _)| {
+                stroke_bounds
+                    .intersects_w_tolerance(page_bounds, Engine::STROKE_BOUNDS_INTERSECTION_TOLERANCE)
+            })
+        })
+        .collect::<Vec<Aabb>>();
+    if pages_bounds.is_empty() {
+        pages_bounds.push(Aabb::new(Vector2::ZERO, format_size));
+    }
+
+    let background = snapshot.document.config.background;
+    pages_bounds
+        .into_iter()
+        .map(|page_bounds| {
+            let page_strokes = entries
+                .iter()
+                .filter(|(_, _, stroke_bounds, _)| stroke_bounds.intersects(&page_bounds))
+                .map(|(layer, _, _, stroke)| LayeredStroke {
+                    stroke: Arc::clone(stroke),
+                    layer: *layer,
+                })
+                .collect::<Vec<LayeredStroke>>();
+            StrokeContent::default()
+                .with_strokes(page_strokes)
+                .with_background(background)
+                .with_bounds(page_bounds)
+        })
+        .collect()
 }

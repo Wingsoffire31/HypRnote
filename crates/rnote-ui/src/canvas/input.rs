@@ -45,16 +45,20 @@ pub(crate) fn handle_pointer_controller_event(
     // A right-click on a selection opens the context menu in the canvas wrapper.
     // Don't let the pointer controller switch to the temporary shaper pen here,
     // because changing the pen style override deselects the selected strokes.
-    // Never swallow a release event when a pen stroke is already in progress.
-    if !is_stylus
-        && (gdk_event_type == gdk::EventType::ButtonPress
-            || (gdk_event_type == gdk::EventType::ButtonRelease && pen_state != PenState::Down))
+    // Never swallow events when a pen drag/stroke is already in progress.
+    if (gdk_event_type == gdk::EventType::ButtonPress
+        || gdk_event_type == gdk::EventType::ButtonRelease)
         && event
             .downcast_ref::<gdk::ButtonEvent>()
             .is_some_and(|button_event| button_event.button() == gdk::BUTTON_SECONDARY)
-        && !canvas.engine_ref().nothing_selected()
     {
-        return (glib::Propagation::Stop, pen_state, stylus_active);
+        let engine = canvas.engine_ref();
+        if !engine.nothing_selected()
+            && engine.penholder.current_pen_progress()
+                != rnote_compose::penevent::PenProgress::InProgress
+        {
+            return (glib::Propagation::Stop, pen_state, stylus_active);
+        }
     }
 
     // GTK can deliver mouse motion events while a stylus is hovering or drawing.

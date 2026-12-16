@@ -168,5 +168,93 @@
         </child>
       </object>
     </child>
+    <child>
+      <object class="GtkSeparator">
+        <property name="orientation">vertical</property>
+      </object>
+    </child>
+    <child>
+      <object class="GtkBox">
+        <property name="orientation">vertical</property>
+        <style>
+          <class name="linked" />
+        </style>
+        <child>
+          <object class="GtkButton" id="convert_to_handwriting_button">
+            <property name="icon-name">document-edit-symbolic</property>
+            <property name="tooltip_text">Aktuellen Text in Handschrift umwandeln</property>
+            <style>
+              <class name="flat" />
+            </style>
+          </object>
+        </child>
+        <child>
+          <object class="GtkMenuButton" id="handwriting_options_menubutton">
+            <property name="direction">left</property>
+            <property name="popover">handwriting_options_popover</property>
+            <property name="icon-name">view-more-symbolic</property>
+            <property name="tooltip_text">Handschrift-Stil &amp; Eigene Schrift</property>
+            <style>
+              <class name="flat" />
+            </style>
+          </object>
+        </child>
+      </object>
+    </child>
+    <object class="GtkPopover" id="handwriting_options_popover">
+      <property name="position">left</property>
+      <child>
+        <object class="GtkBox">
+          <property name="orientation">vertical</property>
+          <property name="spacing">8</property>
+          <property name="margin-top">8</property>
+          <property name="margin-bottom">8</property>
+          <property name="margin-start">8</property>
+          <property name="margin-end">8</property>
+          <child>
+            <object class="GtkLabel">
+              <property name="label">Text → Handschrift</property>
+              <property name="xalign">0.0</property>
+              <style>
+                <class name="heading" />
+              </style>
+            </object>
+          </child>
+          <child>
+            <object class="GtkDropDown" id="handwriting_style_dropdown">
+              <property name="hexpand">true</property>
+            </object>
+          </child>
+          <child>
+            <object class="GtkCheckButton" id="handwriting_use_pen_checkbutton">
+              <property name="label">Aktuelle Stiftfarbe &amp; -dicke nutzen</property>
+              <property name="active">true</property>
+            </object>
+          </child>
+          <child>
+            <object class="GtkBox">
+              <property name="orientation">horizontal</property>
+              <property name="spacing">4</property>
+              <child>
+                <object class="GtkButton" id="handwriting_record_button">
+                  <property name="label">Eigene Schrift erstellen / bearbeiten…</property>
+                  <property name="hexpand">true</property>
+                </object>
+              </child>
+              <child>
+                <object class="GtkButton" id="handwriting_delete_font_button">
+                  <property name="icon-name">user-trash-symbolic</property>
+                  <property name="tooltip_text">Ausgewählte eigene Schrift löschen</property>
+                  <property name="visible">false</property>
+                  <style>
+                    <class name="flat" />
+                  </style>
+                </object>
+              </child>
+            </object>
+          </child>
+        </object>
+      </child>
+    </object>
   </template>
 </interface>

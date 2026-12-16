@@ -116,6 +116,26 @@
             </style>
           </object>
         </child>
+        <child>
+          <object class="GtkButton" id="selection_send_to_ai_button">
+            <property name="tooltip_text">Auswahl an KI-Assistent senden</property>
+            <property name="action-name">win.send-selection-to-ai</property>
+            <property name="icon-name">mail-send-symbolic</property>
+            <style>
+              <class name="flat" />
+            </style>
+          </object>
+        </child>
+        <child>
+          <object class="GtkButton" id="selection_convert_latex_button">
+            <property name="tooltip_text">Handschrift / Auswahl in LaTeX &amp; Text umwandeln</property>
+            <property name="action-name">win.convert-selection-to-latex</property>
+            <property name="icon-name">insert-text-symbolic</property>
+            <style>
+              <class name="flat" />
+            </style>
+          </object>
+        </child>
       </object>
     </child>
   </template>

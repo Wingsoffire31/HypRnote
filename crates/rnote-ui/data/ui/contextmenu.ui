@@ -27,6 +27,10 @@
             <attribute name="action">win.send-selection-to-ai</attribute>
           </item>
           <item>
+            <attribute name="label" translatable="yes">Convert Selection to _LaTeX / Text</attribute>
+            <attribute name="action">win.convert-selection-to-latex</attribute>
+          </item>
+          <item>
             <attribute name="label" translatable="yes">_Crop Image…</attribute>
             <attribute name="action">win.crop-image</attribute>
           </item>

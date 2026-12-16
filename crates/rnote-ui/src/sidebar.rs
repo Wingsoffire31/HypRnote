@@ -1,5 +1,7 @@
 // Imports
-use crate::{RnAppMenu, RnAppWindow, RnPagesPanel, RnSettingsPanel, RnWorkspaceBrowser};
+use crate::{
+    RnAppMenu, RnAppWindow, RnPagesPanel, RnSettingsPanel, RnTemplatesPanel, RnWorkspaceBrowser,
+};
 use gettextrs::gettext;
 use gtk4::{
     Button, CompositeTemplate, Widget, glib, glib::clone, prelude::*, subclass::prelude::*,
@@ -26,6 +28,7 @@ mod imp {
         #[template_child]
         pub(crate) settings_panel: TemplateChild<RnSettingsPanel>,
         pub(crate) pages_panel: RnPagesPanel,
+        pub(crate) templates_panel: RnTemplatesPanel,
     }
 
     #[glib::object_subclass]
@@ -51,6 +54,12 @@ mod imp {
                 Some("pages_page"),
                 &gettext("Pages"),
                 "view-paged-symbolic",
+            );
+            self.sidebar_stack.add_titled_with_icon(
+                &self.templates_panel,
+                Some("templates_page"),
+                "Vorlagen",
+                "insert-object-symbolic",
             );
         }
 
@@ -114,6 +123,10 @@ impl RnSidebar {
         self.imp().pages_panel.clone()
     }
 
+    pub(crate) fn templates_panel(&self) -> RnTemplatesPanel {
+        self.imp().templates_panel.clone()
+    }
+
     pub(crate) fn init(&self, appwindow: &RnAppWindow) {
         let imp = self.imp();
 
@@ -121,13 +134,16 @@ impl RnSidebar {
         imp.workspacebrowser.get().init(appwindow);
         imp.settings_panel.get().init(appwindow);
         imp.pages_panel.init(appwindow);
+        imp.templates_panel.init(appwindow);
 
         imp.sidebar_stack.connect_visible_child_name_notify(clone!(
             #[weak(rename_to = sidebar)]
             self,
             move |stack| {
-                if stack.visible_child_name().as_deref() == Some("pages_page") {
-                    sidebar.pages_panel().refresh();
+                match stack.visible_child_name().as_deref() {
+                    Some("pages_page") => sidebar.pages_panel().refresh(),
+                    Some("templates_page") => sidebar.templates_panel().refresh_custom_templates(),
+                    _ => {}
                 }
             }
         ));

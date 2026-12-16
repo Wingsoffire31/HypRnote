@@ -75,6 +75,10 @@ impl ChronoComponent {
     pub(crate) fn new(t: u32, layer: StrokeLayer) -> Self {
         Self { t, layer }
     }
+
+    pub(crate) fn t(&self) -> u32 {
+        self.t
+    }
 }
 
 /// Systems that are related to their chronological ordering.

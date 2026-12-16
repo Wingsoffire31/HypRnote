@@ -682,6 +682,13 @@ impl RnAppWindow {
         if widget_flags.store_modified {
             canvas.set_unsaved_changes(true);
             canvas.set_empty(false);
+            if self.split_view().shows_sidebar()
+                && self.sidebar().sidebar_stack().visible_child_name().as_deref()
+                    == Some("pages_page")
+                && self.active_tab_canvas().is_some_and(|c| &c == canvas)
+            {
+                self.sidebar().pages_panel().schedule_refresh();
+            }
         }
         if widget_flags.view_modified {
             canvas.queue_allocate();
@@ -808,6 +815,15 @@ impl RnAppWindow {
         self.main_header()
             .canvasmenu()
             .refresh_page_indicator(current, total);
+        if current > 0 {
+            self.sidebar().pages_panel().update_active_page(current);
+        }
+    }
+
+    pub(crate) fn begin_close_with_pdf_sync(&self) {
+        self.imp().close_in_progress.set(true);
+        self.main_header().set_sensitive(false);
+        self.sidebar().headerbar().set_sensitive(false);
     }
 
     fn setup_search(&self) {
@@ -1364,6 +1380,21 @@ impl RnAppWindow {
                     .canvas()
             })
             .any(|c| c.save_in_progress())
+    }
+
+    pub(crate) fn tabs_any_pdf_sync_pending(&self) -> bool {
+        self.get_all_tabs()
+            .into_iter()
+            .any(|tab| tab.canvas().has_pending_or_active_pdf_sync())
+    }
+
+    pub(crate) async fn flush_all_tabs_pdf_sync(&self) {
+        for tab in self.get_all_tabs() {
+            let canvas = tab.canvas();
+            if canvas.has_pending_or_active_pdf_sync() {
+                canvas.flush_pending_pdf_sync().await;
+            }
+        }
     }
 
     pub(crate) fn tabs_query_file_opened(

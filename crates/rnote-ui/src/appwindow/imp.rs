@@ -447,6 +447,20 @@ impl WindowImpl for RnAppWindow {
                                 dialogs::dialog_close_window(&appwindow).await;
                             }
                         ));
+                    } else if appwindow.tabs_any_pdf_sync_pending() {
+                        appwindow.overlays().dispatch_toast_text_singleton(
+                            "PDF-Synchronisierung wird abgeschlossen...",
+                            None,
+                            &mut appwindow.imp().save_in_progress_toast.borrow_mut(),
+                        );
+                        glib::spawn_future_local(clone!(
+                            #[weak]
+                            appwindow,
+                            async move {
+                                appwindow.flush_all_tabs_pdf_sync().await;
+                                appwindow.close_force();
+                            }
+                        ));
                     } else {
                         appwindow.close_force();
                     }
@@ -467,6 +481,25 @@ impl WindowImpl for RnAppWindow {
                 obj,
                 async move {
                     dialogs::dialog_close_window(&appwindow).await;
+                }
+            ));
+        } else if obj.tabs_any_pdf_sync_pending() {
+            self.close_in_progress.set(true);
+            self.main_header.headerbar().set_sensitive(false);
+            self.sidebar.headerbar().set_sensitive(false);
+            obj.overlays().dispatch_toast_text_singleton(
+                "PDF-Synchronisierung wird abgeschlossen...",
+                None,
+                &mut self.save_in_progress_toast.borrow_mut(),
+            );
+            glib::spawn_future_local(clone!(
+                #[weak(rename_to=appwindow)]
+                obj,
+                async move {
+                    appwindow.overlays().progressbar_start_pulsing();
+                    appwindow.flush_all_tabs_pdf_sync().await;
+                    appwindow.overlays().progressbar_finish();
+                    appwindow.close_force();
                 }
             ));
         } else {

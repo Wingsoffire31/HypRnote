@@ -64,6 +64,7 @@ impl StrokeStore {
     /// Rebuild the slotmap with empty render components with the keys returned from the stroke components.
     pub(crate) fn rebuild_render_components_slotmap(&mut self) {
         self.render_components = slotmap::SecondaryMap::new();
+        self.rendered_keys.clear();
         self.stroke_components.keys().for_each(|key| {
             self.render_components
                 .insert(key, RenderComponent::default());
@@ -144,6 +145,7 @@ impl StrokeStore {
         viewport: Aabb,
         image_scale: f64,
     ) {
+        let mut mark_rendered = false;
         if let Some(stroke) = self.stroke_components.get(key)
             && let Some(render_comp) = self.render_components.get_mut(key)
         {
@@ -163,6 +165,7 @@ impl StrokeStore {
                             render_comp.images = images;
                             render_comp.state = RenderCompState::ForViewport(viewport);
                             render_comp.generation = render_comp.generation.wrapping_add(1);
+                            mark_rendered = true;
                         }
                         Err(e) => {
                             render_comp.state = RenderCompState::Dirty;
@@ -176,6 +179,7 @@ impl StrokeStore {
                         render_comp.images = images;
                         render_comp.state = RenderCompState::ForViewport(viewport);
                         render_comp.generation = render_comp.generation.wrapping_add(1);
+                        mark_rendered = true;
                     }
                 }
                 Ok(GeneratedContentImages::Full(images)) => {
@@ -192,6 +196,7 @@ impl StrokeStore {
                             render_comp.images = images;
                             render_comp.state = RenderCompState::Complete;
                             render_comp.generation = render_comp.generation.wrapping_add(1);
+                            mark_rendered = true;
                         }
                         Err(e) => {
                             render_comp.state = RenderCompState::Dirty;
@@ -205,6 +210,7 @@ impl StrokeStore {
                         render_comp.images = images;
                         render_comp.state = RenderCompState::Complete;
                         render_comp.generation = render_comp.generation.wrapping_add(1);
+                        mark_rendered = true;
                     }
                 }
                 Err(e) => {
@@ -212,6 +218,9 @@ impl StrokeStore {
                     error!("Generating images for stroke with key {key:?} failed, Err: {e:?}");
                 }
             }
+        }
+        if mark_rendered {
+            self.rendered_keys.insert(key);
         }
     }
 
@@ -252,6 +261,7 @@ impl StrokeStore {
             render_comp.needs_rerender = false;
             render_comp.generation = render_comp.generation.wrapping_add(1);
             let generation = render_comp.generation;
+            self.rendered_keys.insert(key);
 
             // Spawn a new thread for image rendering
             rayon::spawn(
@@ -306,18 +316,20 @@ impl StrokeStore {
             stroke_components,
             trash_components,
             render_components,
+            rendered_keys,
+            key_tree,
             ..
         } = self;
 
-        for (key, render_comp) in render_components.iter_mut() {
-            if trash_components.get(key).is_some_and(|t| t.trashed) {
-                continue;
-            }
-            if let Some(stroke) = stroke_components.get(key) {
-                let stroke_bounds = stroke.bounds();
-
-                // skip and clear image buffer if stroke is not in viewport
-                if !viewport_extended.intersects(&stroke_bounds) {
+        // Clear cached textures/rendernodes for previously rendered strokes that are now offscreen or trashed
+        rendered_keys.retain(|&key| {
+            let is_trashed = trash_components.get(key).is_some_and(|t| t.trashed);
+            let in_viewport = !is_trashed
+                && stroke_components
+                    .get(key)
+                    .is_some_and(|stroke| viewport_extended.intersects(&stroke.bounds()));
+            if !in_viewport {
+                if let Some(render_comp) = render_components.get_mut(key) {
                     #[cfg(feature = "ui")]
                     {
                         render_comp.rendernodes.clear();
@@ -326,13 +338,26 @@ impl StrokeStore {
                     render_comp.images.clear();
                     render_comp.needs_rerender = false;
                     render_comp.state = RenderCompState::Dirty;
-                    continue;
                 }
+                false
+            } else {
+                true
+            }
+        });
 
+        let visible_keys = key_tree.keys_intersecting_bounds(viewport_extended);
+        for key in visible_keys {
+            if trash_components.get(key).is_some_and(|t| t.trashed) {
+                continue;
+            }
+            if let Some(stroke) = stroke_components.get(key)
+                && let Some(render_comp) = render_components.get_mut(key)
+            {
                 // only check if rerendering is not forced
                 if !force_regenerate {
                     match render_comp.state {
                         RenderCompState::Complete | RenderCompState::BusyRenderingInTask => {
+                            rendered_keys.insert(key);
                             continue;
                         }
                         RenderCompState::ForViewport(old_viewport) => {
@@ -348,6 +373,7 @@ impl StrokeStore {
                                         * VIEWPORT_EXTENTS_MARGIN_RERENDER_THRESHOLD,
                                 )),
                             ) {
+                                rendered_keys.insert(key);
                                 continue;
                             }
                         }
@@ -361,6 +387,7 @@ impl StrokeStore {
                 render_comp.needs_rerender = false;
                 render_comp.generation = render_comp.generation.wrapping_add(1);
                 let generation = render_comp.generation;
+                rendered_keys.insert(key);
                 let stroke = stroke.clone();
 
                 // Spawn a new thread for image rendering
@@ -388,6 +415,7 @@ impl StrokeStore {
 
     /// Clear all rendering for all strokes.
     pub(crate) fn clear_rendering(&mut self) {
+        self.rendered_keys.clear();
         for (_key, render_comp) in self.render_components.iter_mut() {
             #[cfg(feature = "ui")]
             {
@@ -423,6 +451,7 @@ impl StrokeStore {
                                 Ok(mut rendernodes) => {
                                     render_comp.rendernodes.append(&mut rendernodes);
                                     render_comp.images.push(image);
+                                    self.rendered_keys.insert(key);
                                 }
                                 Err(e) => {
                                     render_comp.state = RenderCompState::Dirty;
@@ -434,6 +463,7 @@ impl StrokeStore {
                             #[cfg(not(feature = "ui"))]
                             {
                                 render_comp.images.push(image);
+                                self.rendered_keys.insert(key);
                             }
                         }
 
@@ -528,6 +558,12 @@ impl StrokeStore {
                 }
             }
         }
+        if matches!(
+            self.render_components.get(key).map(|c| c.state),
+            Some(RenderCompState::ForViewport(_) | RenderCompState::Complete)
+        ) {
+            self.rendered_keys.insert(key);
+        }
     }
 
     /// Appends the images to the render component of the stroke.
@@ -564,6 +600,7 @@ impl StrokeStore {
                     }
                 }
             }
+            self.rendered_keys.insert(key);
         }
     }
 

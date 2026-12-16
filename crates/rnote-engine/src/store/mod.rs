@@ -21,7 +21,7 @@ use crate::strokes::Stroke;
 use rnote_compose::shapes::Shapeable;
 use serde::{Deserialize, Serialize};
 use slotmap::{SecondaryMap, SlotMap};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::debug;
@@ -104,6 +104,8 @@ pub struct StrokeStore {
     #[serde(skip)]
     render_components: SecondaryMap<StrokeKey, RenderComponent>,
     #[serde(skip)]
+    pub(super) rendered_keys: HashSet<StrokeKey>,
+    #[serde(skip)]
     history: VecDeque<HistoryEntry>,
     /// The index of the current live document in the history stack.
     #[serde(skip)]
@@ -123,6 +125,7 @@ impl Default for StrokeStore {
             selection_components: Arc::new(SecondaryMap::new()),
             chrono_components: Arc::new(SecondaryMap::new()),
             render_components: SecondaryMap::new(),
+            rendered_keys: HashSet::new(),
 
             // Start off with state in the history
             history: VecDeque::from(vec![HistoryEntry::default()]),
@@ -392,6 +395,7 @@ impl StrokeStore {
         Arc::make_mut(&mut self.selection_components).remove(key);
         Arc::make_mut(&mut self.chrono_components).remove(key);
         self.render_components.remove(key);
+        self.rendered_keys.remove(&key);
 
         self.key_tree.remove_with_key(key);
         Arc::make_mut(&mut self.stroke_components)
@@ -410,6 +414,7 @@ impl StrokeStore {
         let widget_flags = self.clear_history(HistoryEntry::default());
 
         self.render_components.clear();
+        self.rendered_keys.clear();
         self.key_tree.clear();
 
         widget_flags

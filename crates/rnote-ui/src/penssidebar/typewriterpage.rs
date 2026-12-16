@@ -1,11 +1,15 @@
 // Imports
 use crate::RnAppWindow;
 use gtk4::{
-    Button, CompositeTemplate, EmojiChooser, FontDialog, MenuButton, SpinButton, ToggleButton,
-    Widget, glib, glib::clone, pango, prelude::*, subclass::prelude::*,
+    Button, CheckButton, CompositeTemplate, DropDown, EmojiChooser, FontDialog, MenuButton,
+    Popover, SpinButton, StringList, ToggleButton, Widget, glib, glib::clone, pango,
+    prelude::*, subclass::prelude::*,
 };
+use rnote_engine::handwriting::{CustomHandwritingFont, HandwritingStyle};
 use rnote_engine::strokes::textstroke::{TextAlignment, TextAttribute, TextStyle};
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
 use tracing::debug;
 
 mod imp {
@@ -16,6 +20,7 @@ mod imp {
     pub(crate) struct RnTypewriterPage {
         pub(super) prev_picked_font_family: RefCell<Option<pango::FontFamily>>,
         pub(super) refreshing: Cell<bool>,
+        pub(super) custom_fonts: RefCell<Vec<(PathBuf, CustomHandwritingFont)>>,
 
         #[template_child]
         pub(crate) fontdialog_button: TemplateChild<Button>,
@@ -39,6 +44,20 @@ mod imp {
         pub(crate) text_align_end_togglebutton: TemplateChild<ToggleButton>,
         #[template_child]
         pub(crate) text_align_fill_togglebutton: TemplateChild<ToggleButton>,
+        #[template_child]
+        pub(crate) convert_to_handwriting_button: TemplateChild<Button>,
+        #[template_child]
+        pub(crate) handwriting_options_menubutton: TemplateChild<MenuButton>,
+        #[template_child]
+        pub(crate) handwriting_options_popover: TemplateChild<Popover>,
+        #[template_child]
+        pub(crate) handwriting_style_dropdown: TemplateChild<DropDown>,
+        #[template_child]
+        pub(crate) handwriting_use_pen_checkbutton: TemplateChild<CheckButton>,
+        #[template_child]
+        pub(crate) handwriting_record_button: TemplateChild<Button>,
+        #[template_child]
+        pub(crate) handwriting_delete_font_button: TemplateChild<Button>,
     }
 
     #[glib::object_subclass]
@@ -354,6 +373,167 @@ impl RnTypewriterPage {
                     appwindow.handle_widget_flags(widget_flags, &canvas);
                 }
             ));
+
+        // Text -> Handwriting
+        self.refresh_handwriting_fonts(None);
+
+        imp.handwriting_style_dropdown.connect_selected_notify(clone!(
+            #[weak(rename_to = typewriterpage)]
+            self,
+            move |dd| {
+                typewriterpage
+                    .imp()
+                    .handwriting_delete_font_button
+                    .set_visible(dd.selected() >= 3);
+            }
+        ));
+
+        imp.convert_to_handwriting_button.connect_clicked(clone!(
+            #[weak(rename_to = typewriterpage)]
+            self,
+            #[weak]
+            appwindow,
+            move |_| {
+                typewriterpage.convert_active_text_to_handwriting(&appwindow);
+            }
+        ));
+
+        imp.handwriting_options_popover.connect_show(clone!(
+            #[weak(rename_to = typewriterpage)]
+            self,
+            move |_| {
+                typewriterpage.refresh_handwriting_fonts(None);
+            }
+        ));
+
+        imp.handwriting_record_button.connect_clicked(clone!(
+            #[weak(rename_to = typewriterpage)]
+            self,
+            #[weak]
+            appwindow,
+            move |_| {
+                let imp = typewriterpage.imp();
+                imp.handwriting_options_popover.popdown();
+                let idx = imp.handwriting_style_dropdown.selected() as usize;
+                let existing = if idx >= 3 {
+                    imp.custom_fonts.borrow().get(idx - 3).cloned()
+                } else {
+                    None
+                };
+                let page_weak = typewriterpage.downgrade();
+                let on_saved: Rc<dyn Fn(Option<String>)> = Rc::new(move |saved_name| {
+                    if let Some(page) = page_weak.upgrade() {
+                        page.refresh_handwriting_fonts(saved_name.as_deref());
+                    }
+                });
+                crate::templatespanel::open_handwriting_recorder_dialog(
+                    &appwindow,
+                    existing,
+                    on_saved,
+                );
+            }
+        ));
+
+        imp.handwriting_delete_font_button.connect_clicked(clone!(
+            #[weak(rename_to = typewriterpage)]
+            self,
+            move |_| {
+                let imp = typewriterpage.imp();
+                let idx = imp.handwriting_style_dropdown.selected() as usize;
+                if idx < 3 {
+                    return;
+                }
+                let path_opt = imp.custom_fonts.borrow().get(idx - 3).map(|(p, _)| p.clone());
+                if let Some(path) = path_opt {
+                    if let Err(e) = std::fs::remove_file(&path) {
+                        tracing::error!("Failed to remove custom font '{}': {e:?}", path.display());
+                    }
+                    typewriterpage.refresh_handwriting_fonts(None);
+                    imp.handwriting_style_dropdown.set_selected(0);
+                }
+            }
+        ));
+    }
+
+    pub(crate) fn refresh_handwriting_fonts(&self, select_name: Option<&str>) {
+        let imp = self.imp();
+        let prev_idx = imp.handwriting_style_dropdown.selected();
+        let fonts = crate::templatespanel::load_custom_fonts();
+        let mut labels = vec![
+            "Schreibschrift (verbunden)".to_string(),
+            "Druckschrift (gerade)".to_string(),
+            "Füller / Kalligrafie".to_string(),
+        ];
+        for (_, f) in &fonts {
+            labels.push(format!("★ {}", f.name));
+        }
+        let target_idx = if let Some(name) = select_name {
+            fonts
+                .iter()
+                .position(|(_, f)| f.name == name)
+                .map(|i| (3 + i) as u32)
+                .unwrap_or(prev_idx.min((labels.len() - 1) as u32))
+        } else {
+            prev_idx.min((labels.len() - 1) as u32)
+        };
+        *imp.custom_fonts.borrow_mut() = fonts;
+        let str_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        imp.handwriting_style_dropdown
+            .set_model(Some(&StringList::new(&str_refs)));
+        imp.handwriting_style_dropdown.set_selected(target_idx);
+        imp.handwriting_delete_font_button
+            .set_visible(target_idx >= 3);
+    }
+
+    fn convert_active_text_to_handwriting(&self, appwindow: &RnAppWindow) {
+        let imp = self.imp();
+        let Some(canvas) = appwindow.active_tab_canvas() else {
+            appwindow
+                .overlays()
+                .dispatch_toast_error("Kein aktives Dokument gefunden.");
+            return;
+        };
+
+        let selected = imp.handwriting_style_dropdown.selected() as usize;
+        let fonts = imp.custom_fonts.borrow();
+        let (hw_style, custom_font_owned) = if selected >= 3 {
+            (
+                HandwritingStyle::Print,
+                fonts.get(selected - 3).map(|(_, f)| f.clone()),
+            )
+        } else {
+            let st = match selected {
+                1 => HandwritingStyle::Print,
+                2 => HandwritingStyle::Fountain,
+                _ => HandwritingStyle::Cursive,
+            };
+            (st, None)
+        };
+        drop(fonts);
+
+        let use_active_brush_style = imp.handwriting_use_pen_checkbutton.is_active();
+        let res = match canvas.try_engine_mut() {
+            Ok(mut engine) => engine.convert_active_text_to_handwriting(
+                hw_style,
+                custom_font_owned.as_ref(),
+                use_active_brush_style,
+            ),
+            Err(_) => Err(anyhow::anyhow!("Dokument ist gerade beschäftigt.")),
+        };
+        match res {
+            Ok(wf) => {
+                appwindow.handle_widget_flags(wf, &canvas);
+                appwindow.overlays().dispatch_toast_text(
+                    "Text in Handschrift umgewandelt.",
+                    crate::overlays::TEXT_TOAST_TIMEOUT_DEFAULT,
+                );
+            }
+            Err(e) => {
+                appwindow
+                    .overlays()
+                    .dispatch_toast_error(&format!("{e}"));
+            }
+        }
     }
 
     pub(crate) fn refresh_ui(&self, appwindow: &RnAppWindow) {

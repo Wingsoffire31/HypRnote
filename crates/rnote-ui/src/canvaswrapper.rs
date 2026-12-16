@@ -909,14 +909,15 @@ mod imp {
                     #[weak(rename_to=canvaswrapper)]
                     obj,
                     move |gesture, _n_press, x, y| {
-                        if gesture
-                            .current_event()
-                            .is_some_and(|e| e.device_tool().is_some())
                         {
-                            return;
-                        }
-                        if canvaswrapper.canvas().engine_ref().nothing_selected() {
-                            return;
+                            let canvas = canvaswrapper.canvas();
+                            let engine = canvas.engine_ref();
+                            if engine.nothing_selected()
+                                || engine.penholder.current_pen_progress()
+                                    == rnote_compose::penevent::PenProgress::InProgress
+                            {
+                                return;
+                            }
                         }
                         gesture.set_state(EventSequenceState::Claimed);
 

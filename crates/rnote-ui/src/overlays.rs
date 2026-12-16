@@ -87,6 +87,8 @@ mod imp {
 
 /// The default timeout for regular text toasts.
 pub(crate) const TEXT_TOAST_TIMEOUT_DEFAULT: Option<Duration> = Some(Duration::from_secs(5));
+/// The default timeout for error toasts.
+pub(crate) const ERROR_TOAST_TIMEOUT_DEFAULT: Option<Duration> = Some(Duration::from_secs(5));
 
 glib::wrapper! {
     pub(crate) struct RnOverlays(ObjectSubclass<imp::RnOverlays>)
@@ -290,17 +292,21 @@ impl RnOverlays {
                     #[weak]
                     page,
                     async move {
-                        let close_finish_confirm = if page
+                        let canvas = page
                             .child()
                             .downcast::<RnCanvasWrapper>()
                             .unwrap()
-                            .canvas()
-                            .unsaved_changes()
-                        {
+                            .canvas();
+                        let close_finish_confirm = if canvas.unsaved_changes() {
                             dialogs::dialog_close_tab(&appwindow, &page).await
                         } else {
                             true
                         };
+                        if close_finish_confirm && canvas.has_pending_or_active_pdf_sync() {
+                            appwindow.overlays().progressbar_start_pulsing();
+                            canvas.flush_pending_pdf_sync().await;
+                            appwindow.overlays().progressbar_finish();
+                        }
 
                         appwindow.close_tab_finish(&page, close_finish_confirm);
                     }
@@ -475,12 +481,121 @@ impl RnOverlays {
         );
     }
 
-    pub(crate) fn dispatch_toast_text(&self, text: &str, timeout: Option<Duration>) -> adw::Toast {
+    fn build_toast(&self, text: &str, timeout: Option<Duration>, is_error: bool) -> adw::Toast {
+        let Some(dur) = timeout.filter(|d| !d.is_zero()) else {
+            return adw::Toast::builder()
+                .title(text)
+                .priority(adw::ToastPriority::High)
+                .timeout(0)
+                .build();
+        };
+        let timeout_secs = dur.as_secs().max(1) as u32;
+
+        let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        vbox.set_margin_top(2);
+        vbox.set_margin_bottom(2);
+
+        let label = gtk4::Label::new(Some(text));
+        label.set_wrap(true);
+        label.set_xalign(0.0);
+        label.set_max_width_chars(56);
+
+        let bar = gtk4::DrawingArea::new();
+        bar.set_content_height(3);
+        bar.set_hexpand(true);
+
+        let fraction = std::rc::Rc::new(Cell::new(1.0_f64));
+        let frac_draw = std::rc::Rc::clone(&fraction);
+        bar.set_draw_func(move |_area, cr, w, h| {
+            let w_f = f64::from(w.max(1));
+            let h_f = f64::from(h.max(1));
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
+            cr.rectangle(0.0, 0.0, w_f, h_f);
+            let _ = cr.fill();
+
+            let f = frac_draw.get().clamp(0.0, 1.0);
+            if f > 0.0 {
+                if is_error {
+                    cr.set_source_rgba(1.0, 0.45, 0.38, 0.95);
+                } else {
+                    cr.set_source_rgba(0.55, 0.78, 1.0, 0.95);
+                }
+                cr.rectangle(0.0, 0.0, w_f * f, h_f);
+                let _ = cr.fill();
+            }
+        });
+
+        vbox.append(&label);
+        vbox.append(&bar);
+
         let toast = adw::Toast::builder()
-            .title(text)
+            .custom_title(&vbox)
             .priority(adw::ToastPriority::High)
-            .timeout(timeout.map(|t| t.as_secs() as u32).unwrap_or(0))
+            .timeout(timeout_secs)
             .build();
+
+        let timer_id: std::rc::Rc<RefCell<Option<glib::SourceId>>> =
+            std::rc::Rc::new(RefCell::new(None));
+        let start_time = std::rc::Rc::new(Cell::new(std::time::Instant::now()));
+        let total_secs = f64::from(timeout_secs).max(1.0);
+
+        {
+            let timer_cell = std::rc::Rc::clone(&timer_id);
+            let start_time = std::rc::Rc::clone(&start_time);
+            let fraction = std::rc::Rc::clone(&fraction);
+            bar.connect_map(move |bar| {
+                if let Some(old) = timer_cell.borrow_mut().take() {
+                    old.remove();
+                }
+                let start = std::time::Instant::now();
+                start_time.set(start);
+                fraction.set(1.0);
+                bar.queue_draw();
+
+                let bar_weak = bar.downgrade();
+                let timer_tick = std::rc::Rc::clone(&timer_cell);
+                let fraction_tick = std::rc::Rc::clone(&fraction);
+                let start_tick = std::rc::Rc::clone(&start_time);
+                let id = glib::timeout_add_local(Duration::from_millis(50), move || {
+                    let Some(bar) = bar_weak.upgrade() else {
+                        timer_tick.borrow_mut().take();
+                        return glib::ControlFlow::Break;
+                    };
+                    let elapsed = start_tick.get().elapsed().as_secs_f64();
+                    let next = (1.0 - elapsed / total_secs).clamp(0.0, 1.0);
+                    fraction_tick.set(next);
+                    bar.queue_draw();
+                    if next <= 0.0 {
+                        timer_tick.borrow_mut().take();
+                        glib::ControlFlow::Break
+                    } else {
+                        glib::ControlFlow::Continue
+                    }
+                });
+                *timer_cell.borrow_mut() = Some(id);
+            });
+        }
+
+        {
+            let timer_cell = std::rc::Rc::clone(&timer_id);
+            bar.connect_unmap(move |_| {
+                if let Some(id) = timer_cell.borrow_mut().take() {
+                    id.remove();
+                }
+            });
+        }
+
+        toast.connect_dismissed(move |_| {
+            if let Some(id) = timer_id.borrow_mut().take() {
+                id.remove();
+            }
+        });
+
+        toast
+    }
+
+    pub(crate) fn dispatch_toast_text(&self, text: &str, timeout: Option<Duration>) -> adw::Toast {
+        let toast = self.build_toast(text, timeout, false);
         self.toast_overlay().add_toast(toast.clone());
         toast
     }
@@ -498,11 +613,7 @@ impl RnOverlays {
     }
 
     pub(crate) fn dispatch_toast_error(&self, err: &str) -> adw::Toast {
-        let toast = adw::Toast::builder()
-            .title(err)
-            .priority(adw::ToastPriority::High)
-            .timeout(0)
-            .build();
+        let toast = self.build_toast(err, ERROR_TOAST_TIMEOUT_DEFAULT, true);
         self.toast_overlay().add_toast(toast.clone());
         error!("{err}");
         toast
